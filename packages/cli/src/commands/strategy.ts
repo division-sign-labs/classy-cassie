@@ -10,7 +10,7 @@ import {
   type PredictionExecutionConfig,
 } from "@quotient-forecasting/cassie-core";
 import { ask, confirm, select } from "../context.js";
-import { loadBotConfig, saveBotConfig } from "../paths.js";
+import { botConfigPath, loadBotConfig, saveBotConfig } from "../paths.js";
 import { elicitSignalCategories, parseExcludedCategories, setSportsSignals } from "../signal-categories.js";
 
 export const RECOMMENDED_STRATEGY = {
@@ -300,6 +300,12 @@ export async function runStrategy(botId: string, opts: StrategyOptions = {}): Pr
   }
   if (cfg.strategy.id === "kalshi-commodities") {
     throw new Error(`${botId} uses kalshi-commodities.\ncassie commodities configure ${botId}\ncassie commodities status ${botId}`);
+  }
+  if (cfg.strategy.id === "underdog-ladder") {
+    throw new Error(
+      `${botId} runs underdog-ladder — its settings live under strategy.config in ${botConfigPath(botId)} ` +
+        `(see strategies/underdog-ladder/README.md); edit that file and restart the bot`,
+    );
   }
   if (cfg.strategy.id !== "signals" && cfg.strategy.id !== "flip-flat") {
     throw new Error(`bot "${botId}" runs the unsupported "${cfg.strategy.id}" strategy`);

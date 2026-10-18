@@ -242,8 +242,8 @@ export class Engine {
     this.sportsHold = new SportsHoldGuard({ ...deps, now: this.now });
     this.minimumSkips = new RefusalLog(deps.log, this.now);
     if (deps.config.strategy.id === "quotient-swing") this.perps = new PerpExecutor({ ...deps, config: deps.config.strategy.config });
-    if ((deps.config.venue === "polymarket" && ["signals", "flip-flat"].includes(deps.config.strategy.id) && deps.config.execution?.mode !== "legacy")
-      || (deps.config.venue === "kalshi" && deps.config.strategy.id === "kalshi-commodities")) {
+    if ((deps.config.venue === "polymarket" && ["signals", "flip-flat", "underdog-ladder"].includes(deps.config.strategy.id) && deps.config.execution?.mode !== "legacy")
+      || (deps.config.venue === "kalshi" && (deps.config.strategy.id === "kalshi-commodities" || (deps.config.strategy.id === "underdog-ladder" && deps.config.execution?.mode !== "legacy")))) {
       this.predictions = new PredictionExecutor({ ...deps, sportsHold: this.sportsHold });
     }
   }
@@ -521,7 +521,7 @@ export class Engine {
           marketRef: action.marketRef,
           outcome: isPrediction ? (pos.side as "YES" | "NO") : undefined,
           side: orderSide,
-          desiredSize: pos.size,
+          desiredSize: pos.size * Math.min(1, Math.max(0, action.fraction ?? 1)),
           reduceOnly: !isPrediction,
           // The minimum-notional floor is an entry-only rule. A strategy exit
           // must be able to close a small position; slippage and depth still apply.

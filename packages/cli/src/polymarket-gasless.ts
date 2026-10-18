@@ -8,7 +8,7 @@ export async function resolvePolymarketGaslessAuth(
   cfg: BotConfig,
   deps = { defaultAuth: getOperatorDefault, botSecret: getKeystoreSecret },
 ): Promise<PolymarketGaslessAuth | undefined> {
-  if (cfg.venue !== "polymarket" || !["signals", "flip-flat", "agent"].includes(cfg.strategy.id)) return undefined;
+  if (cfg.venue !== "polymarket" || !["signals", "flip-flat", "agent", "underdog-ladder"].includes(cfg.strategy.id)) return undefined;
   const raw = deps.defaultAuth("polymarket-builder") ?? await deps.botSecret(cfg.id, GASLESS_AUTH_ROLE);
   return raw ? parsePolymarketGaslessAuth(raw) : QUOTIENT_POLYMARKET_GASLESS_AUTH;
 }

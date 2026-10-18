@@ -48,6 +48,7 @@ import {
   isRateLimitError,
 } from "@quotient-forecasting/cassie-core";
 import { FlipFlatStrategy } from "@quotient-forecasting/strategy-flip-flat";
+import { GammaSportsLister, KalshiSportsLister, UnderdogLadderConfigSchema, UnderdogLadderStrategy, assertUnderdogLadderExecutorKeys } from "@quotient-forecasting/strategy-underdog-ladder";
 import {
   AgentConfigSchema,
   AgentStrategy,
@@ -217,7 +218,22 @@ export function buildStrategy(opts: BotRuntimeOptions): Strategy {
     throw new Error("market-make is event-driven and must be built through BotService's dedicated controller");
   }
   if (id === "quotient-swing") throw new Error("quotient-swing uses BotService's protected swing controller");
-  throw new Error(`unknown strategy "${id}" — supported strategies are "signals", "agent", and "market-make"`);
+  if (id === "underdog-ladder") {
+    if (opts.config.venue !== "polymarket" && opts.config.venue !== "kalshi") {
+      throw new Error(`underdog-ladder runs on Polymarket or Kalshi sports markets; bot venue is "${opts.config.venue}"`);
+    }
+    assertUnderdogLadderExecutorKeys(opts.config.strategy.config);
+    if (opts.config.execution?.mode === "legacy") {
+      console.warn("underdog-ladder under execution.mode legacy: exits are market sells and take-profit tranches sell the whole position");
+    }
+    if (opts.config.venue === "kalshi") {
+      const urls = opts.config.venueUrls.kalshi;
+      const series = UnderdogLadderConfigSchema.parse(opts.config.strategy.config).universe.kalshiSeries;
+      return new UnderdogLadderStrategy({ lister: new KalshiSportsLister(urls.demo ? urls.demoApi : urls.api, series) });
+    }
+    return new UnderdogLadderStrategy({ lister: new GammaSportsLister(opts.config.venueUrls.polymarket.gamma) });
+  }
+  throw new Error(`unknown strategy "${id}" — supported strategies are "signals", "agent", "underdog-ladder", and "market-make"`);
 }
 
 export function configuredSignalPollIntervalMin(config: BotConfig): number {

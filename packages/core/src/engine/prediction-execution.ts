@@ -125,6 +125,10 @@ interface Parent extends Omit<PredictionExecutionParentSummary, "reservedNotiona
   minimumEdge: number;
   /** The publisher owns sports entry-edge eligibility; retain this through restarts. */
   sportsSignal?: boolean;
+  /** The strategy owns Q for this sports entry (provenance.qSource === "strategy"); no published signal is required. */
+  strategyQ?: boolean;
+  /** When the strategy last confirmed its Q view (ms); a stale view stops the entry. */
+  qTs?: number;
   minimumNotional: number;
   children: string[];
   lastExitDecision?: "hold" | "normal" | "urgent";
@@ -392,16 +396,21 @@ export class PredictionExecutor {
     return snapshot;
   }
   private get commodities(): boolean { return this.d.config.strategy.id === "kalshi-commodities" && this.d.adapter.id === "kalshi"; }
+  /** Sports strategies that carry their own Q run the generic path on Kalshi too (underdog-ladder). */
+  private get kalshiGeneric(): boolean { return this.d.adapter.id === "kalshi" && !this.commodities && this.d.config.strategy.id === "underdog-ladder"; }
   private entryUnitCost(price: number, provenance?: Record<string, unknown>): number {
-    if (!this.commodities) return price;
+    if (!this.commodities && !this.kalshiGeneric) return price;
     const rate = provenance?.takerFeeRate;
-    if (typeof rate !== "number" || !Number.isFinite(rate) || rate < 0 || rate > .5) throw new Error("commodity fee rate unavailable");
+    if (typeof rate !== "number" || !Number.isFinite(rate) || rate < 0 || rate > .5) {
+      if (this.commodities) throw new Error("commodity fee rate unavailable");
+      return price + .07 * price * (1 - price) + .01; // Kalshi's published taker schedule when the strategy did not stamp one
+    }
     return price + rate * price * (1 - price) + .01;
   }
 
   private requireSupport(): void {
     const a = this.d.adapter;
-    if ((!this.commodities && a.id !== "polymarket") || !a.executionMarket || !a.executionOrder || !a.cancelOrderChecked || !a.placeOrderWithLifecycle || !a.tradeSettlements || !a.tokenBalance || (a.id === "polymarket" && !a.heartbeat)) {
+    if ((!this.commodities && !this.kalshiGeneric && a.id !== "polymarket") || !a.executionMarket || !a.executionOrder || !a.cancelOrderChecked || !a.placeOrderWithLifecycle || !a.tradeSettlements || !a.tokenBalance || (a.id === "polymarket" && !a.heartbeat)) {
       throw new Error("managed prediction execution requires authoritative venue execution APIs");
     }
   }
@@ -514,7 +523,11 @@ export class PredictionExecutor {
       const provenance = action.provenance;
       const latestSignal = this.latestSignal(action.marketRef);
       const rawQ = provenance?.qHeld ?? (latestSignal?.side === outcome ? latestSignal.prob : undefined);
-      const sportsSignal = !this.commodities && action.kind === "enter" && latestSignal?.side === outcome && latestSignal.sleeve === "sports";
+      // A sports strategy may carry its own Q (underdog-ladder): the entry is admitted without a
+      // published signal and is stopped once that Q view is older than signals.maxAgeSec.
+      const strategyQ = !this.commodities && action.kind === "enter" && provenance?.qSource === "strategy" && provenance?.sleeve === "sports" && probability(provenance?.qHeld);
+      const qTs = typeof provenance?.qTs === "string" ? Date.parse(provenance.qTs) : typeof provenance?.qTs === "number" ? provenance.qTs : NaN;
+      const sportsSignal = strategyQ || (!this.commodities && action.kind === "enter" && latestSignal?.side === outcome && latestSignal.sleeve === "sports");
       const minimumEdge = this.strategyNumber("entrySpreadPp", this.commodities || this.legacySignalAllocation ? 10 : 0) / 100;
       if (action.kind === "enter" && !probability(rawQ)) return this.refuse(action, "no usable Q probability");
       const maximumPrice = action.kind === "enter"
@@ -558,6 +571,7 @@ export class PredictionExecutor {
         minOrderSize: market.minOrderSize,
         ...(action.kind === "exit" && action.limitPrice !== undefined ? { minimumPrice: action.limitPrice } : {}), budgetUsd: budget,
         minimumEdge, ...(sportsSignal ? { sportsSignal: true } : {}),
+        ...(strategyQ ? { strategyQ: true, qTs: Number.isFinite(qTs) ? qTs : now } : {}),
         minimumNotional: action.kind === "enter" ? Math.max(this.d.config.risk.minViableNotional, action.minNotional ?? 0) : 0,
         filledSize: 0, filledNotionalUsd: 0, feeUsd: 0, children: [], priorMarketSize: heldSize,
         ...(entryAvgPrice !== undefined ? { entryAvgPrice } : {}),
@@ -730,7 +744,9 @@ export class PredictionExecutor {
     if (this.remaining(p) <= EPS) { if (!current) this.finish(p, "completed"); return; }
     if ((p.fakSubmitted || p.crossingAt !== undefined) && !current) { this.finishParent(p); return; }
     if (current?.status === "canceling" || current?.status === "unknown" || current?.status === "signed") return;
-    if (p.side === "BUY" && this.signals) {
+    if (p.side === "BUY" && p.strategyQ) {
+      if (this.now() - (p.qTs ?? p.admittedAt) > this.d.config.signals.maxAgeSec * 1000) { await this.stopParent(p, "strategy Q is stale"); return; }
+    } else if (p.side === "BUY" && this.signals) {
       const signal = this.latestSignal(p.marketRef);
       const ttl = Math.min(this.d.config.signals.maxAgeSec, signal?.ttlSec ?? this.d.config.signals.maxAgeSec) * 1000;
       if (!signal || signal.side !== p.outcome || !probability(signal.prob) || (p.sportsSignal && signal.sleeve !== "sports") || !Number.isFinite(ttl) || ttl <= 0 || this.now() - Date.parse(signal.ts) > ttl || Date.parse(signal.ts) - this.now() > 1000) {
@@ -758,7 +774,7 @@ export class PredictionExecutor {
     if (polymarketEntry && !current && this.remaining(p) + EPS < m.minOrderSize) { this.finish(p, "completed"); return; }
     if (p.side === "BUY") {
       const latestSignal = this.latestSignal(p.marketRef);
-      const signalQ = latestSignal?.side === p.outcome ? latestSignal.prob : this.signals ? undefined : p.qHeld;
+      const signalQ = p.strategyQ ? p.qHeld : latestSignal?.side === p.outcome ? latestSignal.prob : this.signals ? undefined : p.qHeld;
       const maximumEdge = this.d.config.strategy.config.maxEntrySpreadPp === null ? Number.POSITIVE_INFINITY
         : this.strategyNumber("maxEntrySpreadPp", this.commodities || this.legacySignalAllocation ? 30 : Number.POSITIVE_INFINITY) / 100;
       if (!probability(signalQ) || (!this.commodities && !p.sportsSignal && (signalQ - (bid + ask) / 2 + EPS < p.minimumEdge || signalQ - (bid + ask) / 2 > maximumEdge + EPS))) {

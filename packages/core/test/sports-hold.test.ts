@@ -55,6 +55,14 @@ describe("sports hold after kickoff", () => {
     expect(h.guard.isHeld("game")).toBe(true);
   });
 
+  it("is disabled for underdog-ladder, whose in-game take-profit must keep trading after kickoff", () => {
+    const h = setup();
+    const guard = new SportsHoldGuard({ ...h.deps, config: BotConfigSchema.parse({ id: "ul", venue: "polymarket", strategy: { id: "underdog-ladder", config: {} } }) });
+    expect(guard.enabled).toBe(false);
+    h.advance(60_000);
+    expect(guard.isHeld("game")).toBe(false);
+  });
+
   it("can be explicitly disabled without changing other exit rules", async () => {
     const h = setup({ sportsHoldAfterStart: false }); h.advance(60_000); await h.guard.refresh(["game"]);
     expect(h.guard.isHeld("game")).toBe(false); expect(h.metadata).not.toHaveBeenCalled();

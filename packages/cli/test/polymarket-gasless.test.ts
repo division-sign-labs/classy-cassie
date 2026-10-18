@@ -18,7 +18,7 @@ describe("directional Polymarket gasless authorization", () => {
     await expect(resolvePolymarketGaslessAuth(cfg, { defaultAuth: () => null, botSecret })).resolves.toEqual(relayer);
     expect(botSecret).toHaveBeenCalledWith("poly", "polymarket-gasless");
   });
-  it.each(["signals", "flip-flat", "agent"])("uses bundled authorization for %s without local setup credentials", async strategy => {
+  it.each(["signals", "flip-flat", "agent", "underdog-ladder"])("uses bundled authorization for %s without local setup credentials", async strategy => {
     const resolved = await resolvePolymarketGaslessAuth(parseBotConfig({ id: "poly", venue: "polymarket", strategy: { id: strategy } }),
       { defaultAuth: () => null, botSecret: async () => null });
     expect(resolved === QUOTIENT_POLYMARKET_GASLESS_AUTH).toBe(true);

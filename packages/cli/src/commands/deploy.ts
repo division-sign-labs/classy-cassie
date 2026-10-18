@@ -99,7 +99,7 @@ export function isAdaptivePredictionDeployment(cfg: BotConfig): boolean {
 }
 
 function isPredictionDeployment(cfg: BotConfig): boolean {
-  return (cfg.venue === "polymarket" && ["signals", "flip-flat"].includes(cfg.strategy.id)) || (cfg.venue === "kalshi" && cfg.strategy.id === "kalshi-commodities");
+  return (cfg.venue === "polymarket" && ["signals", "flip-flat", "underdog-ladder"].includes(cfg.strategy.id)) || (cfg.venue === "kalshi" && ["kalshi-commodities", "underdog-ladder"].includes(cfg.strategy.id));
 }
 
 export function runtimeAutostartBeforePreflights(cfg: BotConfig): "0" | "1" {

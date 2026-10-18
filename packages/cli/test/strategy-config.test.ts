@@ -229,3 +229,12 @@ describe("signals recommended allocation", () => {
     await expect(runStrategy("near-resolution", { nearResolutionSizeCutPct: "101" })).rejects.toThrow(/at most 100%/);
   });
 });
+
+describe("underdog-ladder tuner refusal", () => {
+  it("refuses the signals tuner and names the bot JSON path and README", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cassie-underdog-ladder-")); roots.push(root); process.env.CASSIE_HOME = root;
+    saveBotConfig(parseBotConfig({ id: "dogs", venue: "polymarket", strategy: { id: "underdog-ladder", config: {} } }));
+    await expect(runStrategy("dogs", { sportsHoldAfterStart: "on" })).rejects.toThrow(/strategy\.config in .*dogs\.json.*strategies\/underdog-ladder\/README\.md/);
+    expect(loadBotConfig("dogs").strategy.config).toEqual({});
+  });
+});

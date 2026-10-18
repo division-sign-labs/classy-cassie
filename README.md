@@ -151,6 +151,7 @@ shows current state only and says so; redeploy to start recording.
 | `packages/cli`         | the `cassie` binary: wizard, wallet, fund, run, deploy, status, logs, dashboard, portfolio, trade, orders, ticket |
 | `packages/runtime-node` | the bot process: engine loop, SQLite state, unix-socket control API. Same code for `cassie run` and a droplet |
 | `strategies/flip-flat` | the `signals` strategy: follow Quotient signals and hold prediction positions while Q keeps its edge, selling on the first forecast that flips Q, puts Q at the market on a losing position, or collapses Q; its `hold` preset (`--preset hold`) buys one fixed lot per market at 15pp+ edge and holds to resolution unless two forecasts flip Q |
+| `strategies/underdog-ladder` | Polymarket and Kalshi sports underdogs Q favours, bought when the price dips to Q minus an edge and exited by a per-league take-profit ladder (tranches, arm/floor, optional price or Q-flip stop); defaults come from `research/underdog-take-profit-2026-10-13` |
 | `skills/cassie`        | agent-facing operator manual ([SKILL.md](skills/cassie/SKILL.md)) + thesis policy (`thesis/mappings.json`) |
 | `fixtures/`            | signal + order-book fixtures for the offline e2e                     |
 

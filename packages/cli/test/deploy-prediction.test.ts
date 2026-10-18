@@ -63,19 +63,22 @@ function orphan(): Droplet {
 }
 
 describe("adaptive prediction deployment", () => {
-  it("recognizes default and explicit adaptive execution only for supported Polymarket strategies", () => {
-    for (const strategy of ["signals", "flip-flat"]) {
+  it("recognizes default and explicit adaptive execution only for supported strategies per venue", () => {
+    for (const strategy of ["signals", "flip-flat", "underdog-ladder"]) {
       expect(isAdaptivePredictionDeployment(bot({ strategy }))).toBe(true);
       expect(isAdaptivePredictionDeployment(bot({ strategy, mode: "adaptive" }))).toBe(true);
       expect(isAdaptivePredictionDeployment(bot({ strategy, mode: "legacy" }))).toBe(false);
-      expect(isAdaptivePredictionDeployment(bot({ strategy, venue: "kalshi", mode: "adaptive" }))).toBe(false);
+      // Only underdog-ladder (and kalshi-commodities) run the adaptive executor on Kalshi.
+      expect(isAdaptivePredictionDeployment(bot({ strategy, venue: "kalshi", mode: "adaptive" }))).toBe(strategy === "underdog-ladder");
     }
+    expect(isAdaptivePredictionDeployment(bot({ strategy: "underdog-ladder", venue: "kalshi", mode: "legacy" }))).toBe(false);
+    expect(runtimeAutostartBeforePreflights(bot({ strategy: "underdog-ladder", venue: "kalshi" }))).toBe("0");
     expect(isAdaptivePredictionDeployment(bot({ strategy: "agent" }))).toBe(false);
     expect(isAdaptivePredictionDeployment(bot({ strategy: "market-make" }))).toBe(false);
   });
 
   it("keeps protected runtimes stopped until preflights finish", () => {
-    for (const strategy of ["signals", "flip-flat", "market-make"]) {
+    for (const strategy of ["signals", "flip-flat", "underdog-ladder", "market-make"]) {
       expect(runtimeAutostartBeforePreflights(bot({ strategy }))).toBe("0");
     }
     expect(runtimeAutostartBeforePreflights(bot({ strategy: "quotient-swing", venue: "hyperliquid" }))).toBe("0");

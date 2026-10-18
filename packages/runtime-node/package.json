@@ -41,6 +41,7 @@
     "@quotient-forecasting/strategy-flip-flat": "workspace:*",
     "@quotient-forecasting/strategy-market-make": "workspace:*",
     "@quotient-forecasting/strategy-quotient-swing": "workspace:*",
+    "@quotient-forecasting/strategy-underdog-ladder": "workspace:*",
     "better-sqlite3": "13.0.3",
     "zod": "4.4.3"
   },
