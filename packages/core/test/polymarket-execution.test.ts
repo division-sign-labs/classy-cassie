@@ -182,31 +182,40 @@ describe("Polymarket submission bounds and certainty", () => {
   });
 });
 
+/** Data API v2 `/v2/positions`: one page of snake_case rows in the `{ data, pagination }` envelope. */
+function stubPositions(rows: Record<string, unknown>[]) {
+  const positionsFetch = vi.fn(async () => new Response(
+    JSON.stringify({ data: rows, pagination: { limit: 1000, offset: 0, has_more: false, next_cursor: null } }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  ));
+  vi.stubGlobal("fetch", positionsFetch);
+  return positionsFetch;
+}
+const hexCondition = (seed: string) => `0x${seed.repeat(64).slice(0, 64)}`;
+
 describe("Polymarket authenticated reconciliation", () => {
   it("reads resolved holdings and redeems using position identity when closed-market metadata is unavailable", async () => {
+    const condition = hexCondition("c");
     const redeemPositions = vi.fn(async () => ({ transactionId: "relay", wait: async () => ({ transactionHash: "hash", transactionId: "relay" }) }));
-    const adapter = adapterWith({
-      listPositions: async function* () { yield { items: [{ tokenId: "no", oppositeTokenId: "yes", conditionId: "condition",
-        outcome: "No", oppositeOutcome: "Yes", size: ".75", avgPrice: ".8", curPrice: "0", redeemable: true }] }; },
-      redeemPositions,
-    });
+    stubPositions([{ token_id: "no", opposite_token_id: "yes", condition_id: condition, outcome: "No", opposite_outcome: "Yes",
+      current_size: 0.75, total_size: 2, avg_price: 0.8, current_price: 0, redeemable: true, status: "REDEEMABLE" }]);
+    const adapter = adapterWith({ account: { wallet: account.funder }, redeemPositions });
     const metadata = vi.fn(async () => { throw new Error("resolved market unavailable"); });
     (adapter as unknown as { marketInfoForToken: typeof metadata }).marketInfoForToken = metadata;
     const positions = await adapter.positions(account);
-    expect(positions).toEqual([expect.objectContaining({ marketRef: "yes", tokenId: "no", conditionId: "condition", redeemable: true, currentPrice: 0 })]);
+    expect(positions).toEqual([expect.objectContaining({ marketRef: "yes", tokenId: "no", conditionId: condition, size: 0.75, redeemable: true, currentPrice: 0 })]);
     await adapter.redeem(account, positions[0]!);
-    expect(redeemPositions).toHaveBeenCalledExactlyOnceWith({ conditionId: "condition" });
+    expect(redeemPositions).toHaveBeenCalledExactlyOnceWith({ conditionId: condition });
     expect(metadata).not.toHaveBeenCalled();
   });
 
   it("reads matchup holdings whose outcomes are team names, in the canonical first-token-is-YES orientation", async () => {
-    const adapter = adapterWith({
-      listPositions: async function* () { yield { items: [
-        { tokenId: "saints", oppositeTokenId: "vikings", conditionId: "game", outcome: "Saints", oppositeOutcome: "Vikings", size: "111", avgPrice: ".45", curPrice: ".445" },
-        { tokenId: "brewers", oppositeTokenId: "padres", conditionId: "series", outcome: "Milwaukee Brewers", oppositeOutcome: "San Diego Padres", size: "100", avgPrice: ".5", curPrice: ".885" },
-        { tokenId: "draw", conditionId: "three-way", outcome: "Draw", size: "5", avgPrice: ".3", curPrice: ".3" },
-      ] }; },
-    });
+    stubPositions([
+      { token_id: "saints", opposite_token_id: "vikings", condition_id: hexCondition("a"), outcome: "Saints", opposite_outcome: "Vikings", current_size: 111, avg_price: 0.45, current_price: 0.445 },
+      { token_id: "brewers", opposite_token_id: "padres", condition_id: hexCondition("b"), outcome: "Milwaukee Brewers", opposite_outcome: "San Diego Padres", current_size: 100, avg_price: 0.5, current_price: 0.885 },
+      { token_id: "draw", condition_id: hexCondition("d"), outcome: "Draw", current_size: 5, avg_price: 0.3, current_price: 0.3 },
+    ]);
+    const adapter = adapterWith({ account: { wallet: account.funder } });
     const info: Record<string, { tokenId: string; outcome: string }[]> = {
       saints: [{ tokenId: "vikings", outcome: "Vikings" }, { tokenId: "saints", outcome: "Saints" }],
       brewers: [{ tokenId: "brewers", outcome: "Milwaukee Brewers" }, { tokenId: "padres", outcome: "San Diego Padres" }],

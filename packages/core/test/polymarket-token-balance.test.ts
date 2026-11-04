@@ -21,18 +21,19 @@ const account: VenueAccount = {
 };
 const START = Date.parse("2026-09-09T12:00:00.000Z");
 
-function pages<T>(...items: T[][]) {
-  return {
-    [Symbol.asyncIterator]: async function* () { for (const page of items) yield { items: page }; },
-    firstPage: async () => ({ items: items[0] ?? [] }),
-  };
-}
+/** Data API v2 `/v2/positions` single-page envelope. */
+const positionsPage = (rows: Record<string, unknown>[]) => new Response(
+  JSON.stringify({ data: rows, pagination: { limit: 1000, offset: 0, has_more: false, next_cursor: null } }),
+  { status: 200, headers: { "content-type": "application/json" } },
+);
 
 function fixture(rows: Record<string, unknown>[] = []) {
-  const client = { listPositions: vi.fn(() => pages(rows)) };
+  const positionsFetch = vi.fn(async (_input: Parameters<typeof fetch>[0], _init?: RequestInit) => positionsPage(rows));
+  vi.stubGlobal("fetch", positionsFetch);
+  const client = { account: { wallet: account.funder } };
   const adapter = new PolymarketAdapter({ urls: VenueUrlsSchema.parse({}) });
   (adapter as unknown as { secure: () => Promise<unknown> }).secure = async () => client;
-  return { adapter, client };
+  return { adapter, client, positionsFetch };
 }
 
 const rateLimited = (retryAfter = 2) => Object.assign(new Error("Request was rate limited"), { name: "RateLimitError", retryAfter });
@@ -43,7 +44,7 @@ beforeEach(() => {
   sdk.balanceAllowance.mockReset().mockResolvedValue({ balance: "5000000", allowances: {} });
   sdk.updateBalanceAllowance.mockReset().mockResolvedValue(undefined);
 });
-afterEach(() => { vi.useRealTimers(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe("token balance refresh throttle", () => {
   it("re-syncs on the first read, reuses the sync for thirty seconds, then re-syncs", async () => {
@@ -119,31 +120,37 @@ describe("token balance refresh throttle", () => {
 });
 
 describe("account read memo", () => {
-  const row = { tokenId: "yes", conditionId: "condition-1", outcome: "Yes", oppositeOutcome: "No", oppositeTokenId: "no",
-    size: "17.7171", avgPrice: "0.42", curPrice: "0.5", redeemable: false, title: "Market" };
+  // A Data API v2 row: snake_case, current_size is the held balance (total_size is lifetime bought).
+  const row = { token_id: "yes", condition_id: `0x${"1".repeat(64)}`, outcome: "Yes", opposite_outcome: "No", opposite_token_id: "no",
+    current_size: 17.7171, total_size: 30, avg_price: 0.42, current_price: 0.5, redeemable: false, title: "Market" };
 
   it("reads all positions in one request and shares it across concurrent and recent callers", async () => {
-    const { adapter, client } = fixture([row]);
+    const { adapter, positionsFetch } = fixture([row]);
     const [first, second] = await Promise.all([adapter.positions(account), adapter.positions(account)]);
     expect(first).toHaveLength(1);
     expect(first[0]).toMatchObject({ marketRef: "yes", tokenId: "yes", outcome: "YES", size: 17.7171, avgPrice: .42 });
     expect(second).toBe(first);
-    expect(client.listPositions).toHaveBeenCalledTimes(1);
-    expect(client.listPositions).toHaveBeenCalledWith({ sizeThreshold: 0, pageSize: 500 });
+    expect(positionsFetch).toHaveBeenCalledTimes(1);
+    const url = new URL(String(positionsFetch.mock.calls[0]![0]));
+    expect(url.pathname).toBe("/v2/positions");
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      user: account.funder, status: "OPEN", filter_type: "TOKENS", filter_amount: "0", include_archived: "true", limit: "1000",
+    });
     vi.setSystemTime(START + 2_000);
     await adapter.positions(account);
-    expect(client.listPositions).toHaveBeenCalledTimes(1);
+    expect(positionsFetch).toHaveBeenCalledTimes(1);
     vi.setSystemTime(START + 3_500);
     await adapter.positions(account);
-    expect(client.listPositions).toHaveBeenCalledTimes(2);
+    expect(positionsFetch).toHaveBeenCalledTimes(2);
   });
 
   it("does not memoize a failed read and keeps families independent", async () => {
-    const { adapter, client } = fixture([row]);
-    client.listPositions.mockImplementationOnce(() => { throw rateLimited(1); });
-    await expect(adapter.positions(account)).rejects.toMatchObject({ name: "RateLimitError" });
+    const { adapter, positionsFetch } = fixture([row]);
+    positionsFetch.mockResolvedValueOnce(new Response(JSON.stringify({ error: "slow down", code: "rate_limited", retryable: true, trace_id: "t" }),
+      { status: 429, headers: { "content-type": "application/json", "retry-after": "1" } }));
+    await expect(adapter.positions(account)).rejects.toMatchObject({ name: "RateLimitError", retryAfter: 1 });
     await expect(adapter.positions(account)).rejects.toBeInstanceOf(VenueRateLimitedError);
-    expect(client.listPositions).toHaveBeenCalledTimes(1);
+    expect(positionsFetch).toHaveBeenCalledTimes(1);
     await expect(adapter.balances(account)).resolves.toEqual([{ asset: "pUSD", total: 5, available: 5 }]);
     vi.setSystemTime(START + 5_000);
     await expect(adapter.positions(account)).resolves.toHaveLength(1);

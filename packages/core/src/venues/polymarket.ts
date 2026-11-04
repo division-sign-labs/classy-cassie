@@ -13,6 +13,8 @@
 //    ~10s lapse window (+5s check cadence). heartbeat() sends ONE beat and
 //    recovers from 400 (expired id). Runtimes call it every ~5s while orders
 //    rest; a lapse cancels all resting orders venue-side.
+//  - Wallet positions come from Data API v2 (`../polymarket/data-api.ts`), not
+//    the SDK: SDK 0.6.0 calls the retired v1 routes (410 since 2026-11-04).
 
 import {
   buildHmacSignature,
@@ -32,6 +34,7 @@ import {
 import { createHash } from "node:crypto";
 import { RequestBudget } from "./request-budget.js";
 import { installPolymarketUserAgent } from "./polymarket-user-agent.js";
+import { fetchPolymarketPositions } from "../polymarket/data-api.js";
 
 /**
  * Which token is the YES side of a binary market. Polymarket labels most markets
@@ -756,23 +759,22 @@ export class PolymarketAdapter implements VenueAdapter {
   private async readPositions(): Promise<Position[]> {
     const client = await this.secure();
     const out: Position[] = [];
-    // One request covers the account (schema maximum 500 rows); the data API allows 150 per 10 s.
-    const rows = await this.budget.run("positions", async () => {
-      const items: Awaited<ReturnType<ReturnType<PmSecureClient["listPositions"]>["firstPage"]>>["items"] = [];
-      for await (const page of client.listPositions({ sizeThreshold: 0, pageSize: 500 })) items.push(...page.items);
-      return items;
-    });
+    // Data API v2 (the SDK's v1 /positions answers 410 since 2026-11-04). One 1000-row
+    // page covers a bot account; a longer book follows next_cursor. A failed or
+    // malformed page fails the whole read, never an empty book.
+    const rows = await this.budget.run("positions", () => fetchPolymarketPositions(this.urls.data, client.account.wallet));
     {
       for (const p of rows) {
-        const size = Number(p.size ?? 0);
-        if (!p.tokenId || size <= 0) continue;
-        const tokenId = String(p.tokenId);
-        // The SDK position record carries the condition, explicit outcome and
+        // current_size is the held balance (v1 size); total_size is lifetime bought shares.
+        const size = Number(p.current_size ?? 0);
+        if (!p.token_id || size <= 0) continue;
+        const tokenId = String(p.token_id);
+        // The position record carries the condition, explicit outcome and
         // sibling token. Closed books must not make the whole account unreadable.
-        let conditionId = String(p.conditionId ?? "");
+        let conditionId = String(p.condition_id ?? "");
         let explicit = p.outcome?.trim().toUpperCase();
         let marketRef = explicit === "YES" ? tokenId :
-          explicit === "NO" && p.oppositeOutcome?.trim().toUpperCase() === "YES" && p.oppositeTokenId ? String(p.oppositeTokenId) : undefined;
+          explicit === "NO" && p.opposite_outcome?.trim().toUpperCase() === "YES" && p.opposite_token_id ? String(p.opposite_token_id) : undefined;
         if (!conditionId || !marketRef) {
           const resolved = await this.marketInfoForToken(tokenId);
           conditionId = resolved.conditionId;
@@ -790,7 +792,7 @@ export class PolymarketAdapter implements VenueAdapter {
           if (known && known !== conditionId) throw new Error("Polymarket position condition changed for a known token");
           this.tokenToCondition.set(ref, conditionId);
         }
-        const reportedCurrentPrice = p.curPrice == null ? undefined : Number(p.curPrice);
+        const reportedCurrentPrice = p.current_price == null ? undefined : Number(p.current_price);
         const currentPrice = reportedCurrentPrice !== undefined && Number.isFinite(reportedCurrentPrice)
           ? reportedCurrentPrice
           : undefined;
@@ -801,11 +803,11 @@ export class PolymarketAdapter implements VenueAdapter {
           outcome,
           side: outcome,
           size,
-          avgPrice: Number(p.avgPrice ?? 0),
+          avgPrice: Number(p.avg_price ?? 0),
           currentPrice,
-          unrealizedPnl: currentPrice === undefined ? undefined : (currentPrice - Number(p.avgPrice ?? 0)) * size,
+          unrealizedPnl: currentPrice === undefined ? undefined : (currentPrice - Number(p.avg_price ?? 0)) * size,
           redeemable: p.redeemable ?? undefined,
-          label: (p as { title?: string | null }).title ?? undefined,
+          label: p.title ?? undefined,
         });
       }
     }

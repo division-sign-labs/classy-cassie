@@ -22,7 +22,7 @@ describe("polymarket user agent", () => {
 
   it("covers every polymarket host, including the data and gamma APIs", async () => {
     const { calls, fetch } = createRecorder();
-    for (const url of ["https://data-api.polymarket.com/positions", "https://gamma-api.polymarket.com/markets", "https://polymarket.com/api/geoblock"]) {
+    for (const url of ["https://data-api.polymarket.com/v2/positions?user=0xabc&status=OPEN", "https://gamma-api.polymarket.com/markets", "https://polymarket.com/api/geoblock"]) {
       await fetch(url);
     }
     expect(calls.map((call) => call.userAgent)).toEqual([

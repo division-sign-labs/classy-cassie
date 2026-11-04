@@ -1,7 +1,7 @@
 // packages/core/test/market-make-redemption.test.ts
 // Polymarket resolution metadata used by the market-make settlement lifecycle.
 
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   parseBotConfig,
   type Position,
@@ -48,17 +48,19 @@ function adapterWithSecureClient(client: unknown): PolymarketAdapter {
 }
 
 describe("Polymarket market-make redemption metadata", () => {
-  it("maps a finite venue curPrice into held-outcome currentPrice, including zero", async () => {
-    const adapter = adapterWithSecureClient({
-      async *listPositions() {
-        yield {
-          items: [
-            { tokenId: YES_TOKEN, size: "2", avgPrice: "0.4", curPrice: "1", redeemable: true },
-            { tokenId: NO_TOKEN, size: "4", avgPrice: "0.3", curPrice: "0", redeemable: true },
-          ],
-        };
-      },
-    });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it("maps a finite venue current_price into held-outcome currentPrice, including zero", async () => {
+    // Data API v2 /v2/positions rows; without an outcome label the token pairing decides the side.
+    const condition = `0x${"ab".repeat(32)}`;
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      data: [
+        { token_id: YES_TOKEN, condition_id: condition, current_size: 2, avg_price: 0.4, current_price: 1, redeemable: true },
+        { token_id: NO_TOKEN, condition_id: condition, current_size: 4, avg_price: 0.3, current_price: 0, redeemable: true },
+      ],
+      pagination: { limit: 1000, offset: 0, has_more: false, next_cursor: null },
+    }), { status: 200, headers: { "content-type": "application/json" } })));
+    const adapter = adapterWithSecureClient({ account: { wallet: account.funder } });
 
     const positions = await adapter.positions(account);
     expect(positions).toHaveLength(2);

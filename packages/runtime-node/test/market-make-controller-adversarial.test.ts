@@ -1528,7 +1528,7 @@ describe("MarketMakeController adversarial lifecycle safety", () => {
     const cancelAllBefore = control.cancelAllCalls;
 
     control.positionReadFailure =
-      "Request to https://data-api.polymarket.com/positions?user=0xabc&limit=20&offset=0 was rate limited";
+      "Request to https://data-api.polymarket.com/v2/positions?user=0xabc&status=OPEN&filter_type=TOKENS&filter_amount=0&include_archived=true&limit=1000 was rate limited";
     clock += 15_000;
     control.bookTs = clock;
     await expect(controller.tick()).resolves.toMatchObject({ fills: 0, actions: 0 });
