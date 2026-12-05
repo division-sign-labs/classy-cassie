@@ -36,6 +36,7 @@ import { mirrorBookForNo, mirrorQuoteForNo } from "./mirror.js";
 import { StateKeys, getJson, setJson } from "../state.js";
 import { PerpExecutor, isProtectiveOrder } from "./perp-execution.js";
 import { PredictionExecutor, assertPredictionExecutionSettled } from "./prediction-execution.js";
+import { PROPER_BET_STRATEGY_ID } from "./maker-entry.js";
 import { positionMarketValue } from "../portfolio.js";
 import { isRateLimitError } from "../venues/transient.js";
 import { RefusalLog } from "./refusal-log.js";
@@ -243,7 +244,8 @@ export class Engine {
     this.minimumSkips = new RefusalLog(deps.log, this.now);
     if (deps.config.strategy.id === "quotient-swing") this.perps = new PerpExecutor({ ...deps, config: deps.config.strategy.config });
     if ((deps.config.venue === "polymarket" && ["signals", "flip-flat", "underdog-ladder"].includes(deps.config.strategy.id) && deps.config.execution?.mode !== "legacy")
-      || (deps.config.venue === "kalshi" && (deps.config.strategy.id === "kalshi-commodities" || (deps.config.strategy.id === "underdog-ladder" && deps.config.execution?.mode !== "legacy")))) {
+      || (deps.config.venue === "kalshi" && (deps.config.strategy.id === "kalshi-commodities"
+        || (["underdog-ladder", PROPER_BET_STRATEGY_ID].includes(deps.config.strategy.id) && deps.config.execution?.mode !== "legacy")))) {
       this.predictions = new PredictionExecutor({ ...deps, sportsHold: this.sportsHold });
     }
   }
@@ -402,6 +404,8 @@ export class Engine {
       openOrders: () => adapter.openOrders(account),
       fills: (since) => adapter.fills(account, since),
       eventRef: adapter.eventRef ? (m) => adapter.eventRef!(m) : undefined,
+      marketStats: adapter.marketStats ? (refs) => adapter.marketStats!(refs) : undefined,
+      seriesFee: adapter.seriesFee ? (series) => adapter.seriesFee!(series) : undefined,
       executionMarket: adapter.executionMarket ? (m, outcome) => adapter.executionMarket!(m, outcome) : undefined,
       candles: adapter.candles ? (m, i, l) => adapter.candles!(m, i, l) : undefined,
       perpInstruments: adapter.perpInstruments ? () => adapter.perpInstruments!() : undefined,

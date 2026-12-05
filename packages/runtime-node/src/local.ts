@@ -12,6 +12,7 @@ import { BotService } from "./service.js";
 import { dashboardSampleMinutesFromEnv } from "./dashboard/sampler.js";
 import type { PolymarketGaslessAuth } from "@quotient-forecasting/cassie-core";
 import { handle } from "./control.js";
+import type { GraphConnection } from "./graph-forecast-feed.js";
 
 export interface LocalRunOpts {
   config: BotConfig;
@@ -22,6 +23,8 @@ export interface LocalRunOpts {
   /** Contributor-test hook for a deterministic signal file. */
   signalsFixturePath?: string;
   quotientToken?: string;
+  /** Read-only Quotient graph credentials. Required by proper-bet only. */
+  graph?: GraphConnection;
   telegramToken?: string;
   telegramChatId?: string;
   webhookUrl?: string;

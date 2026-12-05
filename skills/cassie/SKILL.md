@@ -1,6 +1,6 @@
 ---
 name: cassie
-description: Operate cassie — self-hosted, non-custodial trading bots for prediction markets (Polymarket, Kalshi) and perps (Hyperliquid). Use for creating and funding a bot, wallets and keystore, running a bot locally or deploying it to a DigitalOcean droplet, monitoring it with status and logs, checking portfolio and orders, placing manual or thesis-driven trades, the LLM monitoring-agent strategy (mandate, persona, dry runs), the Q-directed Polymarket market-make strategy, and the risk module's sizing, stop, and leverage rules.
+description: Operate cassie — self-hosted, non-custodial trading bots for prediction markets (Polymarket, Kalshi) and perps (Hyperliquid). Use for creating and funding a bot, wallets and keystore, running a bot locally or deploying it to a DigitalOcean droplet, monitoring it with status and logs, checking portfolio and orders, placing manual or thesis-driven trades, the LLM monitoring-agent strategy (mandate, persona, dry runs), the Q-directed Polymarket market-make strategy, the Kalshi proper-bet strategy, and the risk module's sizing, stop, and leverage rules.
 ---
 
 # cassie — operator manual
@@ -625,6 +625,9 @@ dropped. Shutdown waits up to 3 seconds for the queue to drain.
 
 ## 7. Wiring Quotient signals
 
+`proper-bet` (§15) needs no Quotient key: it reads Q from the Quotient graph with
+`NEO4J_*` credentials instead.
+
 Live signals come from the Quotient gateway
 (`https://quotient-api-gateway.onrender.com/api/v1/signals`, authenticated with an
 `x-quotient-api-key` header — dev.quotient.social is gateway-only and rejects direct
@@ -847,7 +850,7 @@ saved maximum hold still applies.
 | venue       | trading | native TP/SL | deploy | dead man's switch |
 |-------------|---------|--------------|--------|-------------------|
 | polymarket  | ✓       | synthetic    | ✓      | CLOB heartbeat (~10s window) |
-| kalshi      | ✓       | synthetic    | ✓ (US regions only) | none — the engine's TTL cancels are the only order safety net |
+| kalshi      | ✓       | synthetic    | ✓ (US regions only) | none — the engine's TTL cancels are the safety net; proper-bet orders also carry Kalshi `expiration_time` |
 | hyperliquid | ✓       | ✓            | ✓      | scheduleCancel (10-min horizon, refreshed) |
 
 Kalshi notes: RSA API-key auth (key id + private key; no wallet, no gas); markets settle
@@ -1125,3 +1128,58 @@ cassie market-make replay --input <bundle.json> --fill-model all --output <repor
 
 Fill models are `queue`, `trade-through`, `touch`, or `all`; `--config` can supply an
 alternate complete versioned strategy document.
+
+## 15. Kalshi proper-bet strategy (`proper-bet`)
+
+Brier proper betting on Q's Kalshi forecasts. When Q differs from the Kalshi price, the bot
+buys `2 × k × (Q − price)` shares on the side Q thinks is cheap, with `k = 0.12 × equity`
+(60 at $500, recomputed every tick). The price is that side's best bid and the gap is
+measured there; a bet needs a gap of at least 5pp. One entry per market at the first
+qualifying forecast, held to settlement; the strategy never exits.
+
+**Universe.** Markets that start within 5 days (kickoff for sports, close otherwise).
+Sports: KXWTAMATCH, KXNCAAMBGAME, KXNFLGAME, KXNBAGAME, KXNHLGAME, one bet per game.
+Topics: geopolitics, elections, tech-business, politics. Commodities (copper, WTI,
+natural gas, gold series) pass a stricter liquidity gate, at most 2 rungs per event, under
+40% of equity. Sports bets also sit under the 2% per-market sports cap. The full config is
+in `strategies/proper-bet/README.md`.
+
+**Orders.** Each bet is a post-only bid at the side's best bid. Unfilled, it steps up one
+tick every 10 minutes, follows a rising bid, and never prices above
+`min(ask − 1 tick, Q_side − 5pp)`. When the bid rises above that cap, or a newer forecast
+leaves less than 5pp at the working price, the order is canceled. Size only shrinks on a
+reprice. The order ends at the earliest of 24 h, kickoff − 2 min, or close − 60 min; that
+time goes to Kalshi as `expiration_time`, so the order dies even when the bot is down.
+Partial fills are kept and a market with any fill is done. A market whose order ended with
+zero fills (deadline, restart, `cassie pause`, outage) can qualify again later.
+
+**Forecast feed.** A background poller reads committed Kalshi forecasts from the Quotient
+graph every 60 s; no Quotient API key is involved. Put a read-only graph user in the
+nearest `.local.env` as `NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD` and `NEO4J_DATABASE`.
+`cassie run` and `cassie deploy` read them from there; deploy writes them to
+`/etc/cassie/<botId>.env` over SSH stdin. They never go in the bot JSON, user-data or a
+command line. The deploy preflight counts the last 24 h of Kalshi forecasts and stops the
+deploy when the graph read fails.
+
+**Configure and deploy.** `cassie strategy` does not edit proper-bet; edit the bot JSON:
+
+```jsonc
+"venue": "kalshi",
+"risk": { "minViableNotional": 0 },
+"strategy": { "id": "proper-bet", "config": { "dryRun": true } }
+```
+
+Deploy to a US region with `cassie deploy <botId> --from-workspace`. Deploy resumes the bot
+as soon as the preflights pass, so the first deploy runs with `"dryRun": true`: the bot
+logs each would-be bet (market, side, shares, limit, deadline) and places nothing. The
+operator reads those lines in `cassie logs <botId>`, then sets `"dryRun": false` and
+redeploys. Under §10 rule 2 that redeploy is the operator's confirmation of live orders;
+an agent asks before running it.
+
+**Operating.**
+- `cassie pause` cancels every working bet; `cassie resume` lets unexpired zero-fill bets
+  qualify again. `cassie trade` is refused on this adaptive bot.
+- Kalshi settles positions automatically. There is no redeem step and no `resolution`
+  alert; settled positions drop out of `cassie status`.
+- Funding is on kalshi.com (§3); an agent never starts a transfer.
+

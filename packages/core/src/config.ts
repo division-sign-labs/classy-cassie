@@ -294,6 +294,9 @@ export const BotConfigSchema = z
     if (config.strategy.id === "kalshi-commodities" && (config.venue !== "kalshi" || config.execution?.mode === "legacy")) {
       ctx.addIssue({ code: "custom", path: ["strategy", "id"], message: "kalshi-commodities requires Kalshi and managed execution" });
     }
+    if (config.strategy.id === "proper-bet" && (config.venue !== "kalshi" || config.execution?.mode === "legacy")) {
+      ctx.addIssue({ code: "custom", path: ["strategy", "id"], message: "proper-bet requires Kalshi and managed execution" });
+    }
     if (config.strategy.id === "quotient-swing" && config.venue !== "hyperliquid") {
       ctx.addIssue({ code: "custom", path: ["strategy", "id"], message: "quotient-swing requires Hyperliquid" });
     }

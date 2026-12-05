@@ -76,3 +76,42 @@ export function environmentValue(names: readonly string[]): ResolvedLocalValue |
 export function resolveLocalValue(names: readonly string[], startDir = process.cwd()): ResolvedLocalValue | null {
   return localEnvValue(names, startDir) ?? environmentValue(names);
 }
+
+/** Read-only Quotient graph credentials for proper-bet. */
+export interface GraphCredentials {
+  uri: string;
+  user: string;
+  password: string;
+  database?: string;
+  /** Where each value came from. Never includes a value. */
+  origins: string[];
+}
+
+export const GRAPH_CREDENTIAL_NAMES = ["NEO4J_URI", "NEO4J_USER", "NEO4J_PASSWORD"] as const;
+
+/**
+ * NEO4J_URI/NEO4J_USER/NEO4J_PASSWORD (NEO4J_DATABASE optional), each from the nearest
+ * .local.env and then the environment, the same order as the Quotient key.
+ */
+export function resolveGraphCredentials(startDir = process.cwd()): GraphCredentials {
+  const found = new Map<string, ResolvedLocalValue>();
+  for (const name of [...GRAPH_CREDENTIAL_NAMES, "NEO4J_DATABASE"]) {
+    const value = resolveLocalValue([name], startDir);
+    if (value) found.set(name, value);
+  }
+  const missing = GRAPH_CREDENTIAL_NAMES.filter((name) => !found.has(name));
+  if (missing.length > 0) {
+    throw new Error(
+      `proper-bet reads Kalshi forecasts from the Quotient graph and needs ${missing.join(", ")} ` +
+        "in the nearest .local.env or the environment (NEO4J_URI, NEO4J_USER, NEO4J_PASSWORD; NEO4J_DATABASE optional).",
+    );
+  }
+  const database = found.get("NEO4J_DATABASE")?.value;
+  return {
+    uri: found.get("NEO4J_URI")!.value,
+    user: found.get("NEO4J_USER")!.value,
+    password: found.get("NEO4J_PASSWORD")!.value,
+    ...(database ? { database } : {}),
+    origins: [...new Set([...found.values()].map((value) => value.origin))],
+  };
+}

@@ -380,6 +380,67 @@ export interface MarketForecast {
   endsAt?: number;
 }
 
+/**
+ * One committed Q forecast on a Kalshi market, read straight from the Quotient graph
+ * (proper-bet). Timestamps are epoch ms. `probYes` is the YES probability of `marketRef`.
+ */
+export interface GraphForecast {
+  forecastId: string;
+  /** coalesce(publicationCommittedAt, createdAt): when the forecast became readable. */
+  availableAt: number;
+  createdAt: number;
+  probYes: number;
+  forecasterId?: string;
+  refreshReason?: string;
+  /** Kalshi market ticker. */
+  marketRef: string;
+  /** Kalshi event ticker (both team markets of a game share it). */
+  eventRef?: string;
+  seriesTicker?: string;
+  question?: string;
+  yesOutcomeLabel?: string;
+  closed: boolean;
+  /** Kalshi close_time. */
+  closesAt?: number;
+  /** Kalshi expected expiration time. */
+  resolvesAt?: number;
+  /** Graph stamps that /accuracy's topic classifier reads. */
+  sport?: string;
+  league?: string;
+  category?: string;
+  assetTickers: string[];
+  tags: string[];
+  /** Sports: (Market)-[:FOR_GAME]->(Game).kickoffUtc. */
+  kickoffAt?: number;
+  gameKey?: string;
+  gameSide?: string;
+}
+
+export interface GraphForecastQuery {
+  /** Return forecasts whose availableAt is after this, less the feed's overlap window. */
+  sinceMs: number;
+}
+
+/** Batched venue market stats for candidate screening (Kalshi GET /markets?tickers=). */
+export interface MarketStats {
+  marketRef: string;
+  status?: string;
+  yesBid?: number;
+  yesAsk?: number;
+  /** Contracts traded in the last 24 h. */
+  volume24h?: number;
+  openInterest?: number;
+  /** Epoch ms. */
+  closeTime?: number;
+  fractionalTrading?: boolean;
+}
+
+/** Kalshi series fee schedule (GET /series/{ticker}). */
+export interface SeriesFee {
+  feeType: string;
+  feeMultiplier: number;
+}
+
 // ---------------------------------------------------------------------------
 // Strategy contract (§3)
 // ---------------------------------------------------------------------------
@@ -548,6 +609,10 @@ export interface VenueReadApi {
   fills(sinceTs: number): Promise<Fill[]>;
   /** Canonical parent event for cross-market exposure caps. */
   eventRef?(marketRef: string): Promise<string | undefined>;
+  /** Batched quotes, volume and close time for many markets (Kalshi). */
+  marketStats?(marketRefs: readonly string[]): Promise<MarketStats[]>;
+  /** Series fee schedule (Kalshi), cached by the adapter. */
+  seriesFee?(seriesTicker: string): Promise<SeriesFee | undefined>;
   candles?(marketRef: string, interval: CandleInterval, lookback: number): Promise<Candle[]>;
   perpInstruments?(): Promise<PerpInstrument[]>;
   perpAccountSnapshot?(): Promise<PerpAccountSnapshot>;
@@ -675,6 +740,10 @@ export interface VenueAdapter {
   tradeSettlements?(acct: VenueAccount, sinceTs: number): Promise<Fill[]>;
   /** Canonical parent event for cross-market exposure caps. */
   eventRef?(marketRef: string): Promise<string | undefined>;
+  /** Batched quotes, volume and close time for many markets (Kalshi). */
+  marketStats?(marketRefs: readonly string[]): Promise<MarketStats[]>;
+  /** Series fee schedule (Kalshi), cached by the adapter. */
+  seriesFee?(seriesTicker: string): Promise<SeriesFee | undefined>;
   candles?(marketRef: string, interval: CandleInterval, lookback: number): Promise<Candle[]>;
   /** Exact outcome-token book; avoids manufacturing NO from YES. */
   tokenBook?(tokenId: string): Promise<OrderBook>;
@@ -739,6 +808,11 @@ export interface SignalSource {
   forecasts?(query: ForecastQuery): Promise<MarketForecast[]>;
   /** Held-market lifecycle metadata, including markets with no usable Q forecast. */
   marketMetadata?(query: ForecastQuery): Promise<MarketMetadata[]>;
+  /**
+   * Every committed Kalshi forecast available since a cursor (graph feed, proper-bet).
+   * Served from the feed's background cache: never blocks the tick on the graph.
+   */
+  allForecasts?(query: GraphForecastQuery): Promise<GraphForecast[]>;
 }
 
 // ---------------------------------------------------------------------------

@@ -163,4 +163,14 @@ describe("checkCapacity (§9)", () => {
     expect(res.bandDepth).toBe(150);
     expect(res.size).toBe(150);
   });
+
+  it("lets a resting maker bid ignore ask depth while keeping the notional cap and minimum", () => {
+    const risk = RiskConfigSchema.parse({ maxOrderNotional: 30, minViableNotional: 1 });
+    const empty: OrderBook = { ...book, asks: [] };
+    expect(checkCapacity({ side: "BUY", desiredSize: 90, refPrice: 0.5, book: empty, quote: quote(), risk }).ok).toBe(false);
+    const maker = checkCapacity({ side: "BUY", desiredSize: 90, refPrice: 0.5, book: empty, quote: quote(), risk, restingMaker: true });
+    expect(maker).toMatchObject({ ok: true, size: 60 });
+    const tiny = checkCapacity({ side: "BUY", desiredSize: 1, refPrice: 0.5, book: empty, quote: quote(), risk, restingMaker: true });
+    expect(tiny).toMatchObject({ ok: false, belowMinimum: true });
+  });
 });

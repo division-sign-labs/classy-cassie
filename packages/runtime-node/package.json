@@ -40,9 +40,11 @@
     "@quotient-forecasting/strategy-agent": "workspace:*",
     "@quotient-forecasting/strategy-flip-flat": "workspace:*",
     "@quotient-forecasting/strategy-market-make": "workspace:*",
+    "@quotient-forecasting/strategy-proper-bet": "workspace:*",
     "@quotient-forecasting/strategy-quotient-swing": "workspace:*",
     "@quotient-forecasting/strategy-underdog-ladder": "workspace:*",
     "better-sqlite3": "13.0.3",
+    "neo4j-driver": "6.3.2",
     "zod": "4.4.3"
   },
   "devDependencies": {

@@ -238,3 +238,12 @@ describe("underdog-ladder tuner refusal", () => {
     expect(loadBotConfig("dogs").strategy.config).toEqual({});
   });
 });
+
+describe("proper-bet tuner refusal", () => {
+  it("refuses the signals tuner and names the bot JSON path and README", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cassie-proper-bet-")); roots.push(root); process.env.CASSIE_HOME = root;
+    saveBotConfig(parseBotConfig({ id: "pb", venue: "kalshi", strategy: { id: "proper-bet", config: {} } }));
+    await expect(runStrategy("pb", { sportsHoldAfterStart: "on" })).rejects.toThrow(/strategy\.config in .*pb\.json.*strategies\/proper-bet\/README\.md/);
+    expect(loadBotConfig("pb").strategy.config).toEqual({});
+  });
+});

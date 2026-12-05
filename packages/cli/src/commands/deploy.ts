@@ -14,6 +14,7 @@ import { describeTelegramSettings, resolveTelegramSettings } from "../telegram-s
 import { describeWebhookSettings, resolveWebhookSettings } from "../webhook-settings.js";
 import { atomicWritePrivateFile, dirs, loadBotConfig, saveBotConfig } from "../paths.js";
 import { resolveQuotientToken } from "../quotient-token.js";
+import { resolveGraphCredentials, type GraphCredentials } from "../local-env.js";
 import { resolveSurplusApiKey, verifySurplusApiKey } from "../surplus-config.js";
 import {
   DEFAULT_REGION,
@@ -99,7 +100,39 @@ export function isAdaptivePredictionDeployment(cfg: BotConfig): boolean {
 }
 
 function isPredictionDeployment(cfg: BotConfig): boolean {
-  return (cfg.venue === "polymarket" && ["signals", "flip-flat", "underdog-ladder"].includes(cfg.strategy.id)) || (cfg.venue === "kalshi" && ["kalshi-commodities", "underdog-ladder"].includes(cfg.strategy.id));
+  return (cfg.venue === "polymarket" && ["signals", "flip-flat", "underdog-ladder"].includes(cfg.strategy.id)) || (cfg.venue === "kalshi" && ["kalshi-commodities", "underdog-ladder", "proper-bet"].includes(cfg.strategy.id));
+}
+
+/** proper-bet reads the Quotient graph; every other strategy except the plain two-sided maker reads the signals API. */
+export function requiresQuotientKey(cfg: BotConfig): boolean {
+  if (cfg.strategy.id === "proper-bet") return false;
+  const twoSidedMaker = cfg.strategy.id === "market-make" && Boolean(cfg.strategy.config.two_sided) &&
+    !MarketMakeConfigSchema.parse(cfg.strategy.config).two_sided?.adaptive;
+  return !twoSidedMaker;
+}
+
+/** Graph credentials for proper-bet, from the nearest .local.env then the environment. Undefined for other strategies. */
+export function deployGraphCredentials(cfg: BotConfig, startDir = process.cwd()): GraphCredentials | undefined {
+  if (cfg.strategy.id !== "proper-bet") return undefined;
+  try {
+    return resolveGraphCredentials(startDir);
+  } catch (error) {
+    throw new Error(`${(error as Error).message} Deployment stopped before any droplet change.`);
+  }
+}
+
+/**
+ * NEO4J_* lines for /etc/cassie/<bot>.env. Only proper-bet carries them. They travel over
+ * SSH stdin with the other credentials: never in user-data, the bot config, or argv.
+ */
+export function graphEnvEntries(cfg: BotConfig, graph: GraphCredentials | undefined): [string, string | null][] {
+  if (cfg.strategy.id !== "proper-bet") return [];
+  return [
+    ["NEO4J_URI", graph?.uri ?? null],
+    ["NEO4J_USER", graph?.user ?? null],
+    ["NEO4J_PASSWORD", graph?.password ?? null],
+    ["NEO4J_DATABASE", graph?.database ?? null],
+  ];
 }
 
 export function runtimeAutostartBeforePreflights(cfg: BotConfig): "0" | "1" {
@@ -600,11 +633,14 @@ export async function runDeploy(botId: string, opts: DeployOpts = {}): Promise<v
     throw new Error(`size "${size}" is not offered in ${region}. Available: ${chosen.sizes.slice(0, 12).join(", ")}`);
   }
 
+  // proper-bet's graph credentials are checked before the keystore unlock. Never print a value.
+  const graph = deployGraphCredentials(cfg);
+  if (graph) console.log(pc.dim(`graph credential: ${graph.origins.join(", ")}`));
   const creds = await buildRuntimeCreds(cfg);
   const polymarketGaslessAuth = await resolvePolymarketGaslessAuth(cfg);
-  const twoSidedMaker = cfg.strategy.id === "market-make" && Boolean(cfg.strategy.config.two_sided) && !MarketMakeConfigSchema.parse(cfg.strategy.config).two_sided?.adaptive;
-  const resolvedQuotient = twoSidedMaker ? undefined : await resolveQuotientToken(botId);
-  if (!twoSidedMaker && !resolvedQuotient) {
+  const needsQuotientKey = requiresQuotientKey(cfg);
+  const resolvedQuotient = needsQuotientKey ? await resolveQuotientToken(botId) : undefined;
+  if (needsQuotientKey && !resolvedQuotient) {
     throw new Error(
       "no Quotient signals key found — set QUOTIENT_API_TOKEN/QUOTIENT_API_KEY in the environment or nearest .local.env, " +
         "store quotient-token in this bot's keystore, or log in with the quotient CLI. Deployment stopped so the droplet " +
@@ -818,6 +854,7 @@ export async function runDeploy(botId: string, opts: DeployOpts = {}): Promise<v
     ["CASSIE_WEBHOOK_URL", webhook.url ?? null],
     ["CASSIE_WEBHOOK_SECRET", webhook.secret ?? null],
     ["SURPLUS_API_KEY", surplusApiKey],
+    ...graphEnvEntries(deployedCfg, graph),
     ...dashboardEnvLines(deployedCfg),
   ];
   const lines: string[] = [];
@@ -897,10 +934,12 @@ export async function runDeploy(botId: string, opts: DeployOpts = {}): Promise<v
     console.log(pc.green(`Kalshi API access verified from ${chosen.name}`));
   }
 
-  const signals = controlCall(target, botId, "GET", "/signals/check") as { count?: number; required?: boolean };
+  const signals = controlCall(target, botId, "GET", "/signals/check") as { count?: number; required?: boolean; source?: string };
   console.log(signals.required === false
     ? "Quotient credential not required."
-    : `Quotient verified: ${signals.count ?? 0} published rows.`);
+    : signals.source === "neo4j-graph"
+      ? `Quotient graph verified: ${signals.count ?? 0} Kalshi forecasts in the last 24h.`
+      : `Quotient verified: ${signals.count ?? 0} published rows.`);
 
   if (deployedCfg.strategy.id === "agent") {
     const agent = controlCall(target, botId, "GET", "/agent/check") as {
@@ -947,7 +986,12 @@ export async function runDeploy(botId: string, opts: DeployOpts = {}): Promise<v
       ).toFixed(4),
     );
     console.log(`Position checks: ${positionCheckSeconds}s`);
-    console.log(`Signal refresh: ${signalCheckMinutes}m`);
+    if (deployedCfg.strategy.id === "proper-bet") {
+      const pollSec = Number((deployedCfg.strategy.config as Record<string, unknown>).forecastPollSec ?? 60);
+      console.log(`Forecast refresh: ${Number(pollSec.toFixed(4))}s`);
+    } else {
+      console.log(`Signal refresh: ${signalCheckMinutes}m`);
+    }
   }
 
   console.log("");

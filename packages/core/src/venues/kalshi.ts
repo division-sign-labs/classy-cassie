@@ -33,6 +33,15 @@
 // Kalshi settles cash automatically at resolution (no redeem flow) and has no
 // dead man's switch (no heartbeat) — the engine's TTL cancels are the only
 // order safety net.
+//
+// Batched market reads (verified against docs.kalshi.com and the public API on
+// 2026-12-04): GET /markets?tickers=<comma list> returns every listed market in
+// one response when `tickers` is the only filter (no cursor, no limit), with
+// status, yes_bid_dollars, yes_ask_dollars, volume_24h_fp, open_interest_fp and
+// close_time on each row; `fractional_trading_enabled` is not in the documented
+// Market schema and is read only when present. GET /series/{series_ticker}
+// returns series.fee_type ("quadratic", "quadratic_with_maker_fees",
+// "quadratic_with_combo_maker_fees", "flat") and series.fee_multiplier (number).
 
 import { constants as cryptoConstants, createHash, createPrivateKey, sign as cryptoSign, type KeyObject } from "node:crypto";
 import { readFileSync, existsSync } from "node:fs";
@@ -52,8 +61,11 @@ import type {
   PredictionOrderState,
   OrderStatus,
   Position,
+  MarketStats,
   Quote,
+  SeriesFee,
   SetupContext,
+  TokenBalanceOptions,
   VenueAccount,
   VenueAdapter,
 } from "../types.js";
@@ -66,6 +78,12 @@ type KalshiAccount = Extract<VenueAccount, { venue: "kalshi" }>;
 /** Client-side minimum gap between write actions (basic-tier limits). */
 const MIN_ACTION_GAP_MS = 250;
 const MAX_RETRIES_429 = 2;
+/** GET /markets?tickers= chunk size: keeps the query string short and one response per chunk. */
+const MARKET_STATS_CHUNK = 50;
+/** A failed series lookup is retried after this long; a success is kept for the process lifetime. */
+const SERIES_FEE_RETRY_MS = 60_000;
+/** Non-refresh token balances in one supervision pass share one positions scan. */
+const POSITIONS_MEMO_MS = 2_000;
 
 // ---------------------------------------------------------------------------
 // Pure helpers (exported for tests)
@@ -230,7 +248,38 @@ type KalshiMarket = {
   market_type?: string; fractional_trading_enabled?: boolean; volume_24h_fp?: string | number;
   price_level_structure?: string;
   price_ranges?: Array<{ start: string; end: string; step: string }>;
+  yes_bid_dollars?: string | number; yes_ask_dollars?: string | number; open_interest_fp?: string | number;
+  /** Legacy pre-migration fields, tolerated as fallback. */
+  yes_bid?: number; yes_ask?: number; volume_24h?: number; open_interest?: number;
 };
+
+function optionalNumber(value: unknown): number | undefined {
+  if (value === null || value === undefined || value === "" || (typeof value !== "number" && typeof value !== "string")) return undefined;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+/**
+ * One GET /markets row as screening stats. An empty side is undefined: Kalshi reports a
+ * missing YES bid as 0 and a missing YES ask as 1, and neither is a price anyone can trade at.
+ */
+export function mapKalshiMarketStats(m: KalshiMarket & { ticker: string }): MarketStats {
+  const bid = optionalNumber(m.yes_bid_dollars) ?? (optionalNumber(m.yes_bid) !== undefined ? optionalNumber(m.yes_bid)! / 100 : undefined);
+  const ask = optionalNumber(m.yes_ask_dollars) ?? (optionalNumber(m.yes_ask) !== undefined ? optionalNumber(m.yes_ask)! / 100 : undefined);
+  const volume = optionalNumber(m.volume_24h_fp) ?? optionalNumber(m.volume_24h);
+  const openInterest = optionalNumber(m.open_interest_fp) ?? optionalNumber(m.open_interest);
+  const closeTime = m.close_time ? Date.parse(m.close_time) : NaN;
+  return {
+    marketRef: m.ticker,
+    ...(typeof m.status === "string" ? { status: m.status } : {}),
+    ...(bid !== undefined && bid > 0 && bid < 1 ? { yesBid: bid } : {}),
+    ...(ask !== undefined && ask > 0 && ask < 1 ? { yesAsk: ask } : {}),
+    ...(volume !== undefined && volume >= 0 ? { volume24h: volume } : {}),
+    ...(openInterest !== undefined && openInterest >= 0 ? { openInterest } : {}),
+    ...(Number.isFinite(closeTime) ? { closeTime } : {}),
+    ...(typeof m.fractional_trading_enabled === "boolean" ? { fractionalTrading: m.fractional_trading_enabled } : {}),
+  };
+}
 
 function outcomeIdentity(marketRef: string, outcome: "YES" | "NO") {
   return { conditionId: `kalshi:${marketRef}`, tokenId: `kalshi:${marketRef}:${outcome}`, outcome };
@@ -298,7 +347,8 @@ function mapOrderStatus(status: string | undefined, remaining: number, initial: 
 
 export class KalshiAdapter implements VenueAdapter {
   readonly id = "kalshi" as const;
-  readonly verifiedAgainst = "2026-09-04";
+  // 2026-12-04: re-verified for the batched GET /markets?tickers= screen and GET /series/{ticker} fee schedule.
+  readonly verifiedAgainst = "2026-12-04";
   readonly supportsNativeTriggers = false;
 
   private readonly opts: AdapterOpts;
@@ -309,6 +359,13 @@ export class KalshiAdapter implements VenueAdapter {
   private readonly eventRefCache = new Map<string, string>();
   private readonly orderDirections = new Map<string, Direction & { marketRef: string }>();
   private readonly marketTerms = new Map<string, { tickSize: number; minOrderSize: number; observedAt: number }>();
+  /** Series fee schedules: a success is kept for the process; a failure until `retryAt`. */
+  private readonly seriesFees = new Map<string, { fee?: SeriesFee; retryAt: number }>();
+  private readonly seriesFeePending = new Map<string, Promise<SeriesFee | undefined>>();
+  private positionsMemo?: { at: number; positions: Position[] };
+  private positionsPending?: Promise<Position[]>;
+  /** A scan that started before the last invalidation never becomes the shared memo. */
+  private positionsInvalidatedAt = 0;
 
   constructor(opts: AdapterOpts, fetchImpl?: typeof fetch) {
     this.opts = opts;
@@ -478,6 +535,7 @@ export class KalshiAdapter implements VenueAdapter {
   }
 
   async positions(_acct: VenueAccount): Promise<Position[]> {
+    const startedAt = Date.now();
     const out: Position[] = [];
     let cursor: string | undefined;
     do {
@@ -492,6 +550,7 @@ export class KalshiAdapter implements VenueAdapter {
       }
       cursor = res.cursor || undefined;
     } while (cursor);
+    if (startedAt >= this.positionsInvalidatedAt) this.positionsMemo = { at: startedAt, positions: out.map(p => ({ ...p })) };
     return out;
   }
 
@@ -562,6 +621,57 @@ export class KalshiAdapter implements VenueAdapter {
     }
   }
 
+  /**
+   * Batched screening stats: one GET /markets?tickers= per 50 tickers. With `tickers` as the
+   * only filter Kalshi returns every listed market in one response (no cursor, no limit).
+   * Rows for tickers that were not asked for are ignored; unknown tickers are simply absent.
+   */
+  async marketStats(marketRefs: readonly string[]): Promise<MarketStats[]> {
+    const refs = [...new Set(marketRefs.map(ref => ref.trim()).filter(Boolean))];
+    const out: MarketStats[] = [];
+    for (let i = 0; i < refs.length; i += MARKET_STATS_CHUNK) {
+      const chunk = refs.slice(i, i + MARKET_STATS_CHUNK), wanted = new Set(chunk);
+      const res = await this.request<{ markets?: KalshiMarket[] }>("GET", "/markets", { query: { tickers: chunk.join(",") } });
+      for (const m of res.markets ?? []) {
+        if (typeof m.ticker !== "string" || !wanted.has(m.ticker)) continue;
+        wanted.delete(m.ticker);
+        out.push(mapKalshiMarketStats(m as KalshiMarket & { ticker: string }));
+        if (typeof m.event_ticker === "string" && m.event_ticker.trim()) this.eventRefCache.set(m.ticker, `kalshi:${m.event_ticker.trim()}`);
+      }
+    }
+    return out;
+  }
+
+  /** Series fee schedule from GET /series/{ticker}; kept for the process, a failure retried after a minute. */
+  async seriesFee(seriesTicker: string): Promise<SeriesFee | undefined> {
+    const key = seriesTicker.trim();
+    if (!key) return undefined;
+    const cached = this.seriesFees.get(key);
+    if (cached?.fee) return { ...cached.fee };
+    if (cached && Date.now() < cached.retryAt) return undefined;
+    const pending = this.seriesFeePending.get(key);
+    if (pending) return pending;
+    const lookup = (async () => {
+      try {
+        const res = await this.request<{ series?: { ticker?: unknown; fee_type?: unknown; fee_multiplier?: unknown } }>("GET", `/series/${encodeURIComponent(key)}`);
+        const s = res.series;
+        const feeType = typeof s?.fee_type === "string" ? s.fee_type.trim() : "";
+        const multiplier = optionalNumber(s?.fee_multiplier);
+        if (!s || (s.ticker !== undefined && s.ticker !== key) || !feeType || multiplier === undefined || multiplier < 0) throw new Error("invalid Kalshi series fee schedule");
+        const fee: SeriesFee = { feeType, feeMultiplier: multiplier };
+        this.seriesFees.set(key, { fee, retryAt: Number.POSITIVE_INFINITY });
+        return { ...fee };
+      } catch {
+        this.seriesFees.set(key, { retryAt: Date.now() + SERIES_FEE_RETRY_MS });
+        return undefined;
+      } finally {
+        this.seriesFeePending.delete(key);
+      }
+    })();
+    this.seriesFeePending.set(key, lookup);
+    return lookup;
+  }
+
   /** The durable executor consumes a selected-outcome book, including NO prices. */
   async executionMarket(marketRef: string, outcome: "YES" | "NO"): Promise<PredictionExecutionMarket> {
     const [res, yesBook] = await Promise.all([
@@ -595,11 +705,29 @@ export class KalshiAdapter implements VenueAdapter {
     return Number.isFinite(size) && size > 0 ? Math.floor(size * 100 + 1e-9) / 100 : 0;
   }
 
-  async tokenBalance(acct: VenueAccount, tokenId: string): Promise<number> {
+  /**
+   * Kalshi has no per-token balance endpoint: a balance is the authenticated positions scan.
+   * Reads inside one supervision pass share the pass's scan (a few seconds at most); a
+   * refresh, or any confirmed fill (invalidateTokenBalance), forces a new scan.
+   */
+  async tokenBalance(acct: VenueAccount, tokenId: string, opts: TokenBalanceOptions = {}): Promise<number> {
     const match = /^kalshi:(.+):(YES|NO)$/.exec(tokenId);
     if (!match) throw new Error("invalid Kalshi outcome token identity");
-    const positions = await this.positions(acct);
+    const memo = this.positionsMemo;
+    const positions = !opts.refresh && memo && Date.now() - memo.at <= POSITIONS_MEMO_MS ? memo.positions
+      : opts.refresh ? await this.positions(acct) : await this.sharedPositions(acct);
     return positions.filter(p => p.tokenId === tokenId).reduce((sum, p) => sum + p.size, 0);
+  }
+
+  private sharedPositions(acct: VenueAccount): Promise<Position[]> {
+    this.positionsPending ??= this.positions(acct).finally(() => { this.positionsPending = undefined; });
+    return this.positionsPending;
+  }
+
+  invalidateTokenBalance(_tokenId: string): void {
+    this.positionsMemo = undefined;
+    this.positionsPending = undefined;
+    this.positionsInvalidatedAt = Date.now();
   }
 
   private rememberOrder(row: KalshiOrderRow): Direction {

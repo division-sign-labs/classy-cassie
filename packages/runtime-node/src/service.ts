@@ -48,6 +48,7 @@ import {
   isRateLimitError,
 } from "@quotient-forecasting/cassie-core";
 import { FlipFlatStrategy } from "@quotient-forecasting/strategy-flip-flat";
+import { ProperBetConfigSchema, ProperBetStrategy } from "@quotient-forecasting/strategy-proper-bet";
 import { GammaSportsLister, KalshiSportsLister, UnderdogLadderConfigSchema, UnderdogLadderStrategy, assertUnderdogLadderExecutorKeys } from "@quotient-forecasting/strategy-underdog-ladder";
 import {
   AgentConfigSchema,
@@ -75,6 +76,13 @@ import {
   DEFAULT_SIGNAL_POLL_INTERVAL_MIN,
   PollingSignalSource,
 } from "./polling-signal-source.js";
+import {
+  DEFAULT_EXCLUDED_FORECASTERS,
+  DEFAULT_EXCLUDED_REFRESH_REASONS,
+  DEFAULT_GRAPH_POLL_MS,
+  GraphForecastSource,
+  type GraphConnection,
+} from "./graph-forecast-feed.js";
 
 const HEARTBEAT_MS = 5_000;
 const PERP_SUPERVISION_MS = 15_000;
@@ -115,6 +123,8 @@ export interface BotRuntimeOptions {
   version?: string;
   buildId?: string;
   quotientToken?: string;
+  /** Read-only Quotient graph credentials (NEO4J_URI/USER/PASSWORD/DATABASE). Required by proper-bet only. */
+  graph?: GraphConnection;
   telegramToken?: string;
   /** Overrides the saved chat id; deploy forwards TELEGRAM_CHAT_ID from the operator's .local.env. */
   telegramChatId?: string;
@@ -195,6 +205,17 @@ export function buildStrategy(opts: BotRuntimeOptions): Strategy {
   // "signals" is the user-facing name; "flip-flat" is the original id.
   if (id === "signals" || id === "flip-flat") return new FlipFlatStrategy();
   if (id === "kalshi-commodities") return new KalshiCommoditiesStrategy();
+  if (id === "proper-bet") {
+    if (opts.config.venue !== "kalshi") throw new Error(`proper-bet runs on Kalshi; bot venue is "${opts.config.venue}"`);
+    // Validate here, so a bad config stops `cassie run` and the deploy health wait before the
+    // bot resumes, instead of failing every tick of a bot reported live.
+    const parsed = ProperBetConfigSchema.safeParse(opts.config.strategy.config ?? {});
+    if (!parsed.success) {
+      const issues = parsed.error.issues.map((issue) => `${issue.path.length ? issue.path.join(".") : "(config)"}: ${issue.message}`);
+      throw new Error(`proper-bet strategy.config is invalid: ${issues.join("; ")}`);
+    }
+    return new ProperBetStrategy();
+  }
   if (id === "agent") {
     if (!opts.surplusApiKey) {
       throw new Error("the agent strategy needs SURPLUS_API_KEY (environment, .local.env, or bot keystore)");
@@ -233,7 +254,7 @@ export function buildStrategy(opts: BotRuntimeOptions): Strategy {
     }
     return new UnderdogLadderStrategy({ lister: new GammaSportsLister(opts.config.venueUrls.polymarket.gamma) });
   }
-  throw new Error(`unknown strategy "${id}" — supported strategies are "signals", "agent", "underdog-ladder", and "market-make"`);
+  throw new Error(`unknown strategy "${id}" — supported strategies are "signals", "agent", "underdog-ladder", "proper-bet", and "market-make"`);
 }
 
 export function configuredSignalPollIntervalMin(config: BotConfig): number {
@@ -245,7 +266,48 @@ export function configuredSignalPollIntervalMin(config: BotConfig): number {
   return raw;
 }
 
+function configuredStringList(config: BotConfig, key: string, fallback: readonly string[]): string[] {
+  const raw = (config.strategy.config as Record<string, unknown>)[key];
+  if (raw === undefined) return [...fallback];
+  if (!Array.isArray(raw) || raw.some((value) => typeof value !== "string")) {
+    throw new Error(`strategy.config.${key} must be a list of strings`);
+  }
+  return [...raw] as string[];
+}
+
+/** proper-bet graph poll interval: strategy.config.forecastPollSec, default 60 s. */
+export function configuredGraphPollMs(config: BotConfig): number {
+  const raw = (config.strategy.config as Record<string, unknown>).forecastPollSec;
+  if (raw === undefined) return DEFAULT_GRAPH_POLL_MS;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
+    throw new Error("strategy.config.forecastPollSec must be greater than zero");
+  }
+  return Math.round(raw * 1000);
+}
+
+/** The Neo4j forecast feed for proper-bet, polling in the background from construction. */
+export function buildGraphForecastSource(opts: BotRuntimeOptions, log: Logger = opts.log ?? consoleLogger(opts.config.id)): GraphForecastSource {
+  const graph = opts.graph;
+  if (!graph?.uri || !graph.user || !graph.password) {
+    throw new Error("proper-bet reads forecasts from the Quotient graph and needs NEO4J_URI, NEO4J_USER and NEO4J_PASSWORD " +
+      "(nearest .local.env or environment; NEO4J_DATABASE optional)");
+  }
+  const source = new GraphForecastSource({
+    uri: graph.uri,
+    user: graph.user,
+    password: graph.password,
+    ...(graph.database ? { database: graph.database } : {}),
+    pollMs: configuredGraphPollMs(opts.config),
+    excludeForecasters: configuredStringList(opts.config, "excludeForecasters", DEFAULT_EXCLUDED_FORECASTERS),
+    excludeRefreshReasons: configuredStringList(opts.config, "excludeRefreshReasons", DEFAULT_EXCLUDED_REFRESH_REASONS),
+    log,
+  });
+  source.start();
+  return source;
+}
+
 export function buildSignalSource(opts: BotRuntimeOptions, log: Logger = opts.log ?? consoleLogger(opts.config.id)): SignalSource {
+  if (opts.config.strategy.id === "proper-bet") return buildGraphForecastSource(opts, log);
   if (opts.config.strategy.id === "kalshi-commodities") {
     if (!opts.quotientToken) throw new Error("kalshi-commodities requires a Quotient API key");
     const urls = opts.config.venueUrls.kalshi;
@@ -320,6 +382,8 @@ export class BotService {
   private readonly marketMakeState?: MarketMakeStateStore;
   private readonly swing?: SwingController;
   private readonly commodityRecordings?: CommodityRecordingStore;
+  /** proper-bet's Neo4j feed; closed at shutdown. */
+  private readonly graphFeed?: GraphForecastSource;
   private readonly state: SqliteStateStore;
   private readonly opts: BotRuntimeOptions;
   private readonly intervalSeconds: number;
@@ -416,13 +480,15 @@ export class BotService {
       }
     } else {
       this.strategy = buildStrategy(opts);
+      const signals = buildSignalSource(opts, this.log);
+      if (signals instanceof GraphForecastSource) this.graphFeed = signals;
       this.engine = new Engine({
         botId: opts.config.id,
         config: opts.config,
         adapter: this.adapter,
         account: opts.account,
         strategy: this.strategy,
-        signals: buildSignalSource(opts, this.log),
+        signals,
         alerter,
         state: this.state,
         log: this.log,
@@ -505,7 +571,9 @@ export class BotService {
           ? `market-make loop started ${this.marketMaker.status().halted ? "halted" : "active"}; ` +
               `${this.config.strategy.config.two_sided ? "quote checks" : "reconciliation"} every ${compactNumber(this.intervalSeconds)}s`
           : `loop started; position checks every ${compactNumber(this.intervalSeconds)}s; ` +
-              `signals every ${compactNumber(configuredSignalPollIntervalMin(this.config))}m`,
+              (this.graphFeed
+                ? `graph forecasts every ${compactNumber(configuredGraphPollMs(this.config) / 1000)}s`
+                : `signals every ${compactNumber(configuredSignalPollIntervalMin(this.config))}m`),
       );
     } catch (error) {
       this.stopTimers();
@@ -752,6 +820,7 @@ export class BotService {
         primaryFailure = error;
         throw error;
       } finally {
+        await this.graphFeed?.close().catch((error: unknown) => this.log.warn(`graph feed close failed: ${(error as Error).message}`));
         await this.flushAlerts();
         const closeStores = () => {
         const closeFailures: unknown[] = [];
@@ -951,6 +1020,7 @@ export class BotService {
   // --- dashboard reads -------------------------------------------------------
 
   signalCheckMinutes(): number | undefined {
+    if (this.graphFeed) return configuredGraphPollMs(this.config) / 60_000;
     return this.engine ? configuredSignalPollIntervalMin(this.config) : undefined;
   }
 
@@ -984,6 +1054,13 @@ export class BotService {
     if (this.swing) return this.swing.check();
     if (this.config.strategy.id === "market-make" && this.config.strategy.config.two_sided && !MarketMakeConfigSchema.parse(this.config.strategy.config).two_sided?.adaptive) {
       return Promise.resolve({ ok: true, required: false, count: 0, source: "polymarket-books" });
+    }
+    if (this.graphFeed) {
+      // proper-bet reads the graph, not the signals API: prove one bounded read works.
+      return this.graphFeed.check().then(
+        (result) => ({ ...result, required: true, source: "neo4j-graph" }),
+        (error: unknown) => { throw new Error(`Quotient graph check failed: ${(error as Error).message}`); },
+      );
     }
     if (!this.opts.quotientToken) throw new Error("no Quotient API key in this runtime's environment");
     return checkLiveSignalAccess(this.config.signals, this.opts.quotientToken);

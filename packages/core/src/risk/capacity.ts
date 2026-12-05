@@ -23,6 +23,12 @@ export interface CapacityInput {
    * depth checks still apply.
    */
   enforceMinimumNotional?: boolean;
+  /**
+   * A post-only maker bid rests on its own side of the book: the opposite side's depth
+   * neither caps its size nor gates it (an empty ask side is fine). The notional cap and
+   * the minimum-notional floor still apply.
+   */
+  restingMaker?: boolean;
 }
 
 export interface CapacityResult {
@@ -68,11 +74,11 @@ export function checkCapacity(input: CapacityInput): CapacityResult {
     if (!inBand) break;
     bandDepth += lvl.size;
   }
-  if (bandDepth <= 0) {
+  if (bandDepth <= 0 && !input.restingMaker) {
     skipReasons.push(`no depth within ${risk.slippagePct}% of best ${side === "BUY" ? "ask" : "bid"}`);
   }
 
-  const depthCap = bandDepth * (risk.depthCapPct / 100);
+  const depthCap = input.restingMaker ? Number.POSITIVE_INFINITY : bandDepth * (risk.depthCapPct / 100);
   const notionalCap = risk.maxOrderNotional / refPrice;
   let size = Math.min(desiredSize, depthCap, notionalCap);
   const capped = size < desiredSize;
@@ -96,7 +102,7 @@ export function checkCapacity(input: CapacityInput): CapacityResult {
   }
 
   if (skipReasons.length > 0) {
-    const belowMinimum = bandDepth > 0 && skipReasons.length === 1;
+    const belowMinimum = (bandDepth > 0 || input.restingMaker === true) && skipReasons.length === 1;
     return { ok: false, size: 0, limitPrice, bandDepth, capped, skipReasons, notes, ...(belowMinimum ? { belowMinimum } : {}) };
   }
   return { ok: true, size, limitPrice, bandDepth, capped, skipReasons, notes };

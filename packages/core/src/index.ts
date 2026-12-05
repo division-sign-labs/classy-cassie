@@ -25,6 +25,7 @@ export * from "./discovery/polymarket.js";
 export * from "./discovery/kalshi.js";
 export * from "./engine/engine.js";
 export * from "./engine/prediction-execution.js";
+export * from "./engine/maker-entry.js";
 export * from "./engine/prediction-execution-metrics.js";
 export * from "./engine/refusal-log.js";
 export * from "./engine/perp-execution.js";

@@ -24,10 +24,21 @@ describe("renderCloudInit", () => {
       "ARES_API_KEY",
       "PRIVATE",
       "signerPk",
+      "NEO4J_URI",
+      "NEO4J_USER",
+      "NEO4J_PASSWORD",
+      "NEO4J_DATABASE",
     ]) {
       expect(rendered).not.toContain(name);
     }
     expect(rendered).not.toMatch(/0x[0-9a-fA-F]{64}/);
+  });
+
+  it("carries no graph credential in either install mode", () => {
+    // proper-bet's NEO4J_* values reach the droplet only in /etc/cassie/<bot>.env over SSH stdin.
+    for (const userData of [rendered, renderCloudInit({ runtimeVersion: "1.2.3", tarball: true })]) {
+      expect(userData).not.toMatch(/neo4j/i);
+    }
   });
 
   it("runs the bot as an unprivileged user under a template unit", () => {

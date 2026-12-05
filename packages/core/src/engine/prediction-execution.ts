@@ -12,6 +12,7 @@ import { positionMarketValue } from "../portfolio.js";
 import { RefusalLog } from "./refusal-log.js";
 import { SPORTS_HOLD_REASON, type SportsHoldGuard } from "./sports-hold.js";
 import { ExcludedSignalCategoriesSchema, excludedSignalCategory } from "../signals/categories.js";
+import { PROPER_BET_STRATEGY_ID, makerEntryCap, makerFeePerContract, parseMakerEntry, properBetShares, type MakerEntry } from "./maker-entry.js";
 
 export const PREDICTION_EXECUTION_KEY = "prediction:execution:v1";
 
@@ -48,6 +49,19 @@ const AMBIGUOUS_RESOLVE_MS = 30_000;
 const KALSHI_CROSSING_WINDOW_MS = 30_000;
 /** Taker fee allowance on free cash for a crossing entry: protocol rate × p(1−p) plus the builder fee. */
 const ENTRY_TAKER_FEE_ALLOWANCE = 0.02;
+/**
+ * Maker entries (proper-bet): the longest gap between book reads for a resting parent. It
+ * stays well inside the sixty-second stale-book cancel even with a five-second pass cadence.
+ */
+const MAKER_SUPERVISE_MAX_MS = 25_000;
+/** A maker entry needs at least this long before its deadline to be admitted; inside it, every pass supervises. */
+const MAKER_DEADLINE_GUARD_MS = 60_000;
+/** Consecutive refused maker submissions before the parent stops instead of retrying. */
+const MAKER_MAX_REJECTIONS = 5;
+/** proper-bet's eventCapPct when its config omits the key: the strategy schema's default (strategies/proper-bet/src/schema.ts). */
+const PROPER_BET_EVENT_CAP_PCT = 6;
+/** Terminal maker parents leave the checkpoint after this long (outside the fill-reconcile window). */
+const MAKER_PRUNE_AFTER_MS = 3 * 86_400_000;
 /**
  * One CLOB size unit. Fill receipts carry five decimals and the position index four,
  * so any smaller residue between them is rounding, never missing inventory.
@@ -90,6 +104,10 @@ export interface PredictionExecutionParentSummary {
   crossingDeadlineAt?: number;
   cancelReason?: string;
   metrics?: PredictionExecutionMetrics;
+  /** Maker entries (proper-bet): the price the ladder rests at now. */
+  makerPrice?: number;
+  /** Maker entries: the highest price allowed now, min(ask − tick, qSide − floor). */
+  makerCap?: number;
 }
 
 export interface PredictionSupervisionDeferral {
@@ -143,6 +161,24 @@ interface Parent extends Omit<PredictionExecutionParentSummary, "reservedNotiona
   lastValidatedBookAt?: number;
   /** SELL only: the held position's size-weighted average entry price at admission, the P&L basis for its fills. */
   entryAvgPrice?: number;
+  /**
+   * Maker entry terms (proper-bet), persisted so a restart works the ladder by the same rules.
+   * Such a parent never crosses: every child is a post-only GTC bid that expires at deadlineAt.
+   */
+  makerEntry?: MakerEntry;
+  /** Price grid of the market at admission; Q updates snap the cap to it. */
+  makerTick?: number;
+  /** External best ask at the last book read; a Q update recomputes the cap against it. */
+  makerAsk?: number;
+  /** Last ladder step or re-peg (ms). */
+  makerLastStepAt?: number;
+  /** Last cancel for a reprice (ms). */
+  makerLastRepriceAt?: number;
+  /** Last supervised pass, and the parent's order state then; a changed state supervises at once. */
+  makerSupervisedAt?: number;
+  makerOrderState?: string;
+  /** Consecutive submissions the venue refused (post-only would cross, or any definitive refusal). */
+  makerRejections?: number;
 }
 
 interface Child {
@@ -236,6 +272,10 @@ function finitePositive(value: number): boolean { return Number.isFinite(value) 
 function floorTick(value: number, tick: number): number { return Number((Math.floor((value + EPS) / tick) * tick).toFixed(8)); }
 function ceilTick(value: number, tick: number): number { return Number((Math.ceil((value - EPS) / tick) * tick).toFixed(8)); }
 function probability(value: unknown): value is number { return typeof value === "number" && Number.isFinite(value) && value > 0 && value < 1; }
+function floorLot(value: number, lot: number): number { return Number((Math.floor(Math.max(0, value) / lot + 1e-9) * lot).toFixed(6)); }
+function timestamp(value: unknown): number { return typeof value === "string" ? Date.parse(value) : typeof value === "number" ? value : NaN; }
+function maker(p: Parent): p is Parent & { makerEntry: MakerEntry } { return p.side === "BUY" && p.makerEntry !== undefined; }
+type EnterAction = Extract<Action, { kind: "enter" }>;
 
 export class PredictionExecutor {
   private checkpoint?: Checkpoint;
@@ -396,8 +436,19 @@ export class PredictionExecutor {
     return snapshot;
   }
   private get commodities(): boolean { return this.d.config.strategy.id === "kalshi-commodities" && this.d.adapter.id === "kalshi"; }
-  /** Sports strategies that carry their own Q run the generic path on Kalshi too (underdog-ladder). */
-  private get kalshiGeneric(): boolean { return this.d.adapter.id === "kalshi" && !this.commodities && this.d.config.strategy.id === "underdog-ladder"; }
+  /** Strategies that carry their own Q run the generic path on Kalshi too (underdog-ladder, proper-bet). */
+  private get kalshiGeneric(): boolean { return this.d.adapter.id === "kalshi" && !this.commodities && ["underdog-ladder", PROPER_BET_STRATEGY_ID].includes(this.d.config.strategy.id); }
+  /** proper-bet on Kalshi: every entry is a maker ladder parent. */
+  private get properBet(): boolean { return this.d.adapter.id === "kalshi" && this.d.config.strategy.id === PROPER_BET_STRATEGY_ID; }
+  /** Maker entries pay the series maker fee at their own price and no taker fee or allowance. */
+  private makerUnitCost(terms: MakerEntry, price: number): number { return price + makerFeePerContract(terms.makerFeeRate, price); }
+  /** Cash one more share of this BUY parent can still consume. */
+  private reserveUnit(p: Parent): number {
+    if (!maker(p)) return p.maximumPrice;
+    const price = Math.max(p.makerPrice ?? p.maximumPrice, ...this.children(p).filter(working).map(child => child.intent.limitPrice));
+    return this.makerUnitCost(p.makerEntry, price);
+  }
+  private reservation(p: Parent): number { return this.remaining(p) * this.reserveUnit(p); }
   private entryUnitCost(price: number, provenance?: Record<string, unknown>): number {
     if (!this.commodities && !this.kalshiGeneric) return price;
     const rate = provenance?.takerFeeRate;
@@ -451,9 +502,40 @@ export class PredictionExecutor {
     return { placed: false };
   }
 
+  /**
+   * proper-bet entries resolve from local state before any venue read. A working maker parent
+   * takes the action as a Q update, so a failed reconcile cannot drop it. A Q update whose parent
+   * has ended is refused, never admitted as a new bet, and a market with any fill or a held
+   * position is done. Undefined means the action continues to ordinary admission.
+   */
+  private async admitProperBetLocal(action: EnterAction, positions: Position[]): Promise<StrategyActionResult | undefined> {
+    const c = this.checkpoint!;
+    const working = Object.values(c.parents).find(p => p.marketRef === action.marketRef && active(p));
+    if (working && maker(working)) {
+      await this.updateMakerQ(working, action);
+      return { placed: false, executionId: working.id };
+    }
+    const qUpdateFor = action.provenance?.qUpdateFor;
+    if (qUpdateFor !== undefined) return this.refuse(action, "Q update for an entry that is no longer working", { qUpdateFor });
+    return this.properBetDoneRefusal(action, positions);
+  }
+
+  /** "A market with any fill is done": a filled BUY parent or a held position refuses a new proper-bet entry. */
+  private properBetDoneRefusal(action: EnterAction, positions: Position[]): StrategyActionResult | undefined {
+    const filled = Object.values(this.checkpoint!.parents).find(p => p.marketRef === action.marketRef && p.side === "BUY" && p.filledSize > EPS);
+    if (filled) return this.refuse(action, "market already has a filled entry", { executionId: filled.id, filledSize: filled.filledSize });
+    const held = positions.find(p => p.marketRef === action.marketRef && p.size > EPS);
+    if (held) return this.refuse(action, "market already has a held position", { size: held.size });
+    return undefined;
+  }
+
   private async admitInternal(action: DirectionalAction, positions: Position[], exitEvaluatedAt = this.now()): Promise<StrategyActionResult> {
       this.requireSupport();
       const c = await this.load();
+      if (action.kind === "enter" && this.properBet) {
+        const local = await this.admitProperBetLocal(action, positions);
+        if (local) return local;
+      }
       const categoryReason = action.kind === "enter" && this.excludedEntryReason(action.marketRef, action.provenance);
       if (categoryReason) return this.refuse(action, categoryReason);
       await this.d.sportsHold?.refresh([action.marketRef], this.signals);
@@ -482,9 +564,14 @@ export class PredictionExecutor {
             }
           }
           await this.save();
+        } else if (maker(existing)) {
+          await this.updateMakerQ(existing, action);
         }
         return { placed: false, executionId: existing.id };
       }
+      // The reconcile above can apply a late fill to an ended parent of this market.
+      const done = action.kind === "enter" && this.properBet ? this.properBetDoneRefusal(action, positions) : undefined;
+      if (done) return done;
       if (this.stopping) return this.refuse(action, "shutting down");
       if (this.paused) return this.refuse(action, "execution paused");
       if (this.deferring()) return this.refuse(action, `supervision deferred (${this.deferral!.stage})`);
@@ -496,6 +583,12 @@ export class PredictionExecutor {
       const outcome = action.kind === "enter" ? action.side : held[0]?.outcome ?? held[0]?.side;
       if (outcome !== "YES" && outcome !== "NO") return this.refuse(action, "no held outcome to act on");
       if (held.some(p => (p.outcome ?? p.side) !== outcome)) return this.refuse(action, "mixed outcomes held");
+      const makerTerms = action.kind === "enter" && this.properBet ? parseMakerEntry(action.provenance) : undefined;
+      if (action.kind === "enter" && this.properBet) {
+        // proper-bet never crosses: an entry without valid maker terms has no safe way to execute.
+        if (!makerTerms) return this.refuse(action, "proper-bet entry carries no valid maker terms");
+        if (makerTerms.deadlineAt - this.now() < MAKER_DEADLINE_GUARD_MS) return this.refuse(action, "maker entry deadline is less than a minute away", { deadlineAt: makerTerms.deadlineAt });
+      }
       if (action.kind === "enter") {
         const previous = c.entryCooldowns[action.marketRef];
         const cooldown = this.strategyNumber("signalPollIntervalMin", 5) * 60_000;
@@ -516,6 +609,7 @@ export class PredictionExecutor {
         this.defer("admission", error);
         return this.refuse(action, "supervision deferred (admission)");
       }
+      if (makerTerms && action.kind === "enter") return this.admitMaker(action, makerTerms, market, snapshot!, held, outcome);
       this.validateMarket(market, action.marketRef, outcome, action.kind === "exit" && (action.urgent === true || this.exitDuration === 0));
       const external = this.externalBook(market.book, market.tokenId);
       const bid = external.bids[0]!.price;
@@ -535,7 +629,7 @@ export class PredictionExecutor {
         : 1;
       if (!(maximumPrice > 0) || (action.kind === "enter" && maximumPrice + EPS < bid)) return this.refuse(action, "price bound below the best bid", { maximumPrice, bid, ask });
       const cash = snapshot?.cash ?? 0;
-      const reserved = Object.values(c.parents).filter(p => active(p) && p.side === "BUY").reduce((sum, p) => sum + this.remaining(p) * p.maximumPrice, 0);
+      const reserved = Object.values(c.parents).filter(p => active(p) && p.side === "BUY").reduce((sum, p) => sum + this.reservation(p), 0);
       const sportsHeadroom = sportsSignal && snapshot
         ? await this.entryHeadroom({ id: "", marketRef: action.marketRef, sportsSignal: true, provenance }, market, snapshot) : Infinity;
       const budget = action.kind === "enter" ? Math.min(action.notional, this.d.config.risk.maxOrderNotional, Math.max(0, cash - reserved), sportsHeadroom) : 0;
@@ -587,6 +681,126 @@ export class PredictionExecutor {
       await this.save();
       await this.workParent(p, market, snapshot);
       return { placed: false, executionId: id };
+  }
+
+  /**
+   * proper-bet admission: a post-only bid that joins the external best bid, capped at
+   * min(ask − tick, qSide − floor). Sized by the proper-bet rule at the start price, the
+   * strategy's target, the budget and the portfolio caps; the maker fee is reserved, never a
+   * taker fee. The order never crosses and lives until the maker deadline.
+   */
+  private async admitMaker(action: EnterAction, terms: MakerEntry, market: PredictionExecutionMarket, snapshot: PortfolioSnapshot, held: Position[], outcome: "YES" | "NO"): Promise<StrategyActionResult> {
+    const c = this.checkpoint!;
+    this.validateMarket(market, action.marketRef, outcome, false, true);
+    const external = this.externalBook(market.book, market.tokenId);
+    const bid = external.bids[0]?.price, ask = external.asks[0]?.price, tick = market.tickSize, lot = market.minOrderSize;
+    const provenance = action.provenance ?? {};
+    const qHeld = provenance.qHeld;
+    if (!probability(qHeld)) return this.refuse(action, "no usable Q probability");
+    if (bid === undefined) return this.refuse(action, "no external bid to join", { ask });
+    const cap = floorTick(makerEntryCap(qHeld, terms.floor, tick, ask), tick);
+    if (bid > cap + EPS) return this.refuse(action, "gap at the bid is below the floor", { bid, ask, cap, qHeld });
+    const price = floorTick(Math.min(bid, cap), tick);
+    if (!probability(price)) return this.refuse(action, "invalid maker start price", { bid, cap });
+    // A failed event lookup refuses this market only; other markets fall back to their own event.
+    let event: string | undefined;
+    try { event = await this.rpc("event identity", async () => this.d.adapter.eventRef?.(action.marketRef)); } catch { event = undefined; }
+    if (this.d.adapter.eventRef && !event) return this.refuse(action, "event identity unavailable");
+    const sportsSignal = provenance.sleeve === "sports";
+    const reserved = Object.values(c.parents).filter(p => active(p) && p.side === "BUY").reduce((sum, p) => sum + this.reservation(p), 0);
+    const headroom = await this.entryHeadroom({ id: "", marketRef: action.marketRef, sportsSignal, provenance }, market, snapshot);
+    const budget = Math.min(action.notional, this.d.config.risk.maxOrderNotional, Math.max(0, snapshot.cash - reserved), headroom);
+    const desired = Math.min(terms.targetShares, properBetShares(terms.scale, qHeld, price, lot), floorLot(budget / this.makerUnitCost(terms, price), lot));
+    const capacity = checkCapacity({ side: "BUY", desiredSize: desired, refPrice: price, book: external, quote: market.quote, risk: this.d.config.risk,
+      minimumNotional: action.minNotional, enforceMinimumNotional: true, restingMaker: true });
+    if (!capacity.ok) return this.refuse(action, `capacity: ${capacity.skipReasons.join("; ")}`);
+    const size = floorLot(this.normalize(capacity.size), lot);
+    if (!(size > EPS) || size + EPS < market.minOrderSize) return this.refuse(action, "size below the venue minimum", { size, minOrderSize: market.minOrderSize, budget, headroom });
+    const now = this.now();
+    const qTs = timestamp(provenance.qTs);
+    const id = `prediction:${this.d.botId}:${++c.sequence}`;
+    const p: Parent = { id, marketRef: action.marketRef, tokenId: market.tokenId, conditionId: market.conditionId, outcome, side: "BUY", status: "active",
+      admittedAt: now, deadlineAt: terms.deadlineAt, targetSize: size, maximumPrice: floorTick(qHeld - terms.floor, tick), minOrderSize: market.minOrderSize,
+      budgetUsd: budget, minimumEdge: terms.floor, ...(sportsSignal ? { sportsSignal: true } : {}), strategyQ: true, qTs: Number.isFinite(qTs) ? qTs : now,
+      minimumNotional: Math.max(this.d.config.risk.minViableNotional, action.minNotional ?? 0),
+      filledSize: 0, filledNotionalUsd: 0, feeUsd: 0, children: [], priorMarketSize: held.reduce((sum, position) => sum + position.size, 0),
+      arrivalBid: bid, ...(ask !== undefined ? { arrivalAsk: ask } : {}),
+      reason: action.reason ?? "proper-bet maker entry", urgent: false,
+      ...(typeof provenance.signalId === "string" ? { signalId: provenance.signalId } : {}),
+      ...(typeof provenance.signalTs === "string" ? { signalTs: provenance.signalTs } : {}),
+      qHeld, provenance, makerEntry: terms, makerTick: tick, ...(ask !== undefined ? { makerAsk: ask } : {}), makerPrice: price, makerCap: cap, makerLastStepAt: now };
+    c.parents[id] = p;
+    this.refusals.resolve(`admit:${action.marketRef}`);
+    c.entryCooldowns[p.marketRef] = { admittedAt: now, refreshedAt: c.refreshedAt ?? 0 };
+    this.d.log.info("prediction maker entry admitted", { executionId: id, marketRef: p.marketRef, outcome, price, cap, size, qHeld, deadlineAt: p.deadlineAt, event });
+    await this.save();
+    await this.workParent(p, market, snapshot);
+    return { placed: false, executionId: id };
+  }
+
+  /**
+   * A newer forecast for a market with a working maker entry updates Q. The cap follows the new
+   * Q in both directions, min(ask − tick, qSide − floor); the target only falls. When the gap at
+   * the working price drops under the floor the remainder ends. An earlier deadline shortens
+   * the entry, and a resting order whose venue expiry outlives it is replaced.
+   */
+  private async updateMakerQ(p: Parent & { makerEntry: MakerEntry }, action: DirectionalAction): Promise<void> {
+    if (action.kind !== "enter" || !parseMakerEntry(action.provenance) || p.status !== "active") return;
+    const raw = action.provenance?.qHeld;
+    if (!probability(raw)) return;
+    const qTs = timestamp(action.provenance?.qTs);
+    const forecastId = action.provenance?.forecastId;
+    // Only a newer forecast (or a different one stamped at the same instant) updates Q.
+    if (Number.isFinite(qTs) && p.qTs !== undefined && (qTs < p.qTs || (qTs === p.qTs && forecastId === p.provenance?.forecastId))) return;
+    // Binary market: Q for the side this parent buys.
+    const q = action.side === p.outcome ? raw : 1 - raw;
+    const terms = p.makerEntry;
+    const tick = p.makerTick ?? .01;
+    const now = this.now();
+    p.qHeld = q;
+    p.qTs = Number.isFinite(qTs) ? qTs : now;
+    p.provenance = { ...p.provenance, qHeld: q, ...(action.provenance?.qTs !== undefined ? { qTs: action.provenance.qTs } : {}), ...(forecastId !== undefined ? { forecastId } : {}) };
+    // Recomputed from the new Q, up or down, against the last ask seen; the next pass re-reads the book.
+    p.maximumPrice = floorTick(q - terms.floor, tick);
+    p.makerCap = floorTick(Math.min(makerEntryCap(q, terms.floor, tick, p.makerAsk), p.maximumPrice), tick);
+    const next = parseMakerEntry(action.provenance)!;
+    const shortened = next.deadlineAt < p.deadlineAt;
+    if (shortened) {
+      p.deadlineAt = next.deadlineAt;
+      p.makerEntry = { ...terms, deadlineAt: next.deadlineAt };
+      p.provenance = { ...p.provenance, makerEntry: p.makerEntry };
+    }
+    p.makerSupervisedAt = undefined;
+    const workingPrice = Math.max(p.makerPrice ?? 0, ...this.children(p).filter(working).map(child => child.intent.limitPrice));
+    this.d.log.info("prediction maker entry Q updated", { executionId: p.id, marketRef: p.marketRef, qHeld: q, cap: p.makerCap, price: workingPrice, forecastId,
+      ...(shortened ? { deadlineAt: p.deadlineAt } : {}) });
+    // Admission needs a minute of life; a deadline moved inside that ends the entry now.
+    if (shortened && p.deadlineAt - now < MAKER_DEADLINE_GUARD_MS) { await this.stopParent(p, "maker entry deadline moved earlier by a newer forecast"); return; }
+    if (workingPrice > p.maximumPrice + EPS) { await this.stopParent(p, "gap at the working price fell below the floor on a newer forecast"); return; }
+    await this.lowerMakerTarget(p, properBetShares(terms.scale, q, p.makerPrice ?? workingPrice, p.minOrderSize ?? 1), "maker order exceeds the target of a newer forecast");
+    if (shortened) {
+      // The venue expiry must not outlive the new deadline: cancel, and the replacement carries it.
+      for (const child of this.children(p).filter(working)) {
+        if (child.intent.expiration === undefined || child.intent.expiration * 1000 > p.deadlineAt) await this.cancel(child, "maker deadline moved earlier by a newer forecast");
+      }
+    }
+    await this.save();
+  }
+
+  /**
+   * Lower a maker parent's total target (never raise it). A working child that could fill past
+   * the new target is canceled first; the next placement recomputes the size from scratch.
+   */
+  private async lowerMakerTarget(p: Parent, total: number, reason: string): Promise<boolean> {
+    const target = Math.max(p.filledSize, Math.min(p.targetSize, total));
+    if (target >= p.targetSize - EPS) return true;
+    const current = this.children(p).find(working);
+    if (current && p.filledSize + Math.max(0, current.intent.size - current.confirmedSize) > target + EPS) {
+      await this.cancel(current, reason);
+      return false;
+    }
+    p.targetSize = target;
+    return true;
   }
 
   supervise(options: PredictionSupervisionOptions = {}): Promise<void> {
@@ -705,13 +919,14 @@ export class PredictionExecutor {
   private remaining(p: Parent): number { return Math.max(0, p.targetSize - p.filledSize); }
   private normalize(size: number): number { return this.d.adapter.normalizeOrderSize?.(Math.max(0, size)) ?? Math.floor(Math.max(0, size) * 100) / 100; }
 
-  private validateMarket(m: PredictionExecutionMarket, ref: string, outcome: "YES" | "NO", bidOnly = false): void {
+  /** `restingMaker`: a maker bid may be the only bid and needs no ask side; a crossed book still fails. */
+  private validateMarket(m: PredictionExecutionMarket, ref: string, outcome: "YES" | "NO", bidOnly = false, restingMaker = false): void {
     const b = m.book;
     if (m.marketRef !== ref || m.outcome !== outcome || !m.tokenId || !m.conditionId || !finitePositive(m.tickSize) || m.tickSize >= 1 || !finitePositive(m.minOrderSize)) throw new Error("invalid execution market identity or terms");
     if (!m.acceptingOrders || !Number.isFinite(m.observedAt) || this.now() - m.observedAt > BOOK_AGE_MS || m.observedAt - this.now() > 1000) throw new Error("market is not accepting orders or metadata is stale");
     if (!Number.isFinite(b.ts) || this.now() - b.ts > BOOK_AGE_MS || b.ts - this.now() > 1000) throw new Error("stale execution book");
     if (b.bids.some(l => !probability(l.price) || !finitePositive(l.size)) || b.asks.some(l => !probability(l.price) || !finitePositive(l.size))) throw new Error("invalid execution book levels");
-    if (!b.bids.length || (!bidOnly && !b.asks.length) || (b.asks.length && b.bids[0]!.price >= b.asks[0]!.price)) throw new Error("empty or crossed execution book");
+    if ((!restingMaker && (!b.bids.length || (!bidOnly && !b.asks.length))) || (b.bids.length && b.asks.length && b.bids[0]!.price >= b.asks[0]!.price)) throw new Error("empty or crossed execution book");
   }
 
   private externalBook(book: OrderBook, tokenId: string): OrderBook {
@@ -735,6 +950,7 @@ export class PredictionExecutor {
       else this.finishParent(p);
       return;
     }
+    if (maker(p)) { await this.workMaker(p, current, supplied, snapshot); return; }
     const entryCross = this.commodities && p.side === "BUY" && (this.d.config.strategy.config.entryStyle !== "adaptive" || this.now() >= p.deadlineAt);
     const polymarketEntry = !this.commodities && p.side === "BUY";
     const phase = polymarketEntry ? this.entryPhase(p) : undefined;
@@ -857,7 +1073,7 @@ export class PredictionExecutor {
       if (!snapshot) return; // no new commitment while the account view is being retried
       const cash = snapshot.cash;
       const otherReserved = Object.values(this.checkpoint!.parents).filter(other => other.id !== p.id && active(other) && other.side === "BUY")
-        .reduce((sum, other) => sum + this.remaining(other) * other.maximumPrice, 0);
+        .reduce((sum, other) => sum + this.reservation(other), 0);
       const unitCost = this.entryUnitCost(price, p.provenance);
       const cashUnitCost = unitCost * (polymarketEntry && crossing ? 1 + ENTRY_TAKER_FEE_ALLOWANCE : 1);
       size = this.normalize(Math.min(size, Math.max(0, p.budgetUsd - p.filledNotionalUsd - p.feeUsd) / unitCost, Math.max(0, cash - otherReserved) / cashUnitCost));
@@ -887,6 +1103,124 @@ export class PredictionExecutor {
       tif: crossing ? (this.commodities || p.side === "SELL" ? "FAK" : "GTC") : "GTC", postOnly: !crossing,
       ...(this.commodities && !crossing ? { expiration: Math.ceil(Math.max(this.now() + 1000, p.deadlineAt) / 1000) } : {}),
       purpose: p.side === "BUY" ? "entry" : p.urgent ? "urgent-exit" : "normal-exit", clientId: "" }, m);
+  }
+
+  /** Order-state signature of a maker parent: any fill, cancellation, refusal or new child changes it. */
+  private makerOrderState(p: Parent): string {
+    const live = this.children(p).filter(working).map(child => `${child.id}:${child.status}:${child.observedMatched}:${child.confirmedSize}`);
+    return `${p.filledSize}|${p.children.length}|${live.join(",")}`;
+  }
+
+  /** A maker parent is read at most every superviseEveryMs (never past 25s) unless its order changed or its deadline is near. */
+  private makerDue(p: Parent & { makerEntry: MakerEntry }, state: string): boolean {
+    const now = this.now();
+    if (p.makerSupervisedAt === undefined || state !== p.makerOrderState || p.deadlineAt - now <= MAKER_DEADLINE_GUARD_MS) return true;
+    return now - p.makerSupervisedAt >= Math.min(p.makerEntry.superviseEveryMs, MAKER_SUPERVISE_MAX_MS)
+      || now - (p.lastValidatedBookAt ?? 0) >= MAKER_SUPERVISE_MAX_MS;
+  }
+
+  /**
+   * The maker ladder (proper-bet). The bid joins the external best bid, steps up stepTicks
+   * after stepEveryMs without a fill, follows a rising bid once it has rested repriceMinRestMs,
+   * stays put when the bid falls, and never prices above min(ask − tick, qSide − floor). A bid
+   * above that cap ends the entry. Each replacement is resized to the proper-bet target at its
+   * price, which only shrinks. Every child is post-only GTC with the venue expiry at deadlineAt.
+   */
+  private async workMaker(p: Parent & { makerEntry: MakerEntry }, current: Child | undefined, supplied?: PredictionExecutionMarket, snapshot?: PortfolioSnapshot): Promise<void> {
+    const terms = p.makerEntry;
+    const now = this.now();
+    if (now >= p.deadlineAt) { await this.stopParent(p, "maker entry deadline"); return; }
+    if (this.remaining(p) <= EPS) { if (!current) this.finish(p, "completed"); return; }
+    if (current?.status === "canceling" || current?.status === "unknown" || current?.status === "signed") {
+      // A reprice cancel the venue did not take is sent again; cancel() keeps its own backoff.
+      if (current.status === "canceling" && current.cancelAcceptedAt === undefined && current.notOpenAt === undefined) await this.cancel(current, "maker cancel retry");
+      // The book stays validated while the order is in flight, so the stale-supervision cancel
+      // fires only when the venue is unreadable. Nothing is repriced until the order settles.
+      if (!supplied && now - (p.lastValidatedBookAt ?? 0) < MAKER_SUPERVISE_MAX_MS) return;
+      const m = supplied ?? await this.rpc("execution market", () => this.d.adapter.executionMarket!(p.marketRef, p.outcome));
+      this.validateMarket(m, p.marketRef, p.outcome, false, true);
+      if (m.tokenId !== p.tokenId || m.conditionId !== p.conditionId) throw new Error("execution token identity changed");
+      p.lastValidatedBookAt = Math.min(m.book.ts, m.observedAt);
+      return;
+    }
+    const state = this.makerOrderState(p);
+    if (!supplied && !this.makerDue(p, state)) return;
+    const m = supplied ?? await this.rpc("execution market", () => this.d.adapter.executionMarket!(p.marketRef, p.outcome));
+    this.validateMarket(m, p.marketRef, p.outcome, false, true);
+    if (m.tokenId !== p.tokenId || m.conditionId !== p.conditionId) throw new Error("execution token identity changed");
+    p.lastValidatedBookAt = Math.min(m.book.ts, m.observedAt);
+    p.makerSupervisedAt = now; p.makerOrderState = state;
+    const b = this.externalBook(m.book, m.tokenId);
+    // Our own order may be the only bid, and the ask side may be empty.
+    const bid = b.bids[0]?.price, ask = b.asks[0]?.price, tick = m.tickSize, lot = m.minOrderSize;
+    p.makerAsk = ask;
+    const q = p.qHeld;
+    if (!probability(q)) { await this.stopParent(p, "no usable Q probability"); return; }
+    const cap = floorTick(Math.min(makerEntryCap(q, terms.floor, tick, ask), p.maximumPrice), tick);
+    p.makerCap = cap;
+    if (!probability(cap)) { await this.stopParent(p, "maker cap is not a valid price"); return; }
+    if (bid !== undefined && bid > cap + EPS) { await this.stopParent(p, "bid above the gap-floor cap"); return; }
+    if (current && current.intent.limitPrice > cap + EPS) { await this.cancel(current, "maker order rests above its cap"); return; }
+    // A shortened deadline: the venue expiry of the resting order must not outlive it.
+    if (current && (current.intent.expiration === undefined || current.intent.expiration * 1000 > p.deadlineAt)) { await this.cancel(current, "maker order expiry outlives its deadline"); return; }
+    let price = p.makerPrice ?? Math.min(bid ?? cap, cap);
+    const lastMove = Math.max(p.makerLastStepAt ?? p.admittedAt, p.lastFillAt ?? 0);
+    if (bid !== undefined && bid > price + EPS) {
+      // Outbid: follow the bid once the order has rested; never step while outbid.
+      if (!current || now - current.createdAt >= terms.repriceMinRestMs) { price = Math.min(bid, cap); p.makerLastStepAt = now; }
+    } else if (now - lastMove >= terms.stepEveryMs) {
+      // Unfilled for a full step interval: become the best bid one step higher.
+      price = Math.min(price + terms.stepTicks * tick, cap); p.makerLastStepAt = now;
+    }
+    price = floorTick(Math.min(price, cap), tick);
+    p.makerPrice = price;
+    if (!probability(price) || (ask !== undefined && price > ask - tick + EPS)) { await this.stopParent(p, "invalid bounded maker price"); return; }
+    if (this.now() - m.book.ts > BOOK_AGE_MS) { await this.stopParent(p, "book expired during risk checks"); return; }
+    const headroom = snapshot ? await this.entryHeadroom(p, m, snapshot) : Number.POSITIVE_INFINITY;
+    if (current) {
+      // Portfolio caps shrink a resting entry instead of stopping it.
+      if (this.reservation(p) > headroom + EPS) {
+        const allowed = p.filledSize + floorLot(headroom / this.reserveUnit(p), lot);
+        if (allowed - p.filledSize + EPS < m.minOrderSize) { await this.stopParent(p, "parent commitment exceeds refreshed portfolio capacity"); return; }
+        if (!await this.lowerMakerTarget(p, allowed, "maker order exceeds refreshed portfolio capacity")) return;
+      }
+      if (p.filledSize + Math.max(0, current.intent.size - current.confirmedSize) > p.targetSize + EPS) { await this.cancel(current, "maker order exceeds its target"); return; }
+      if (Math.abs(current.intent.limitPrice - price) + EPS < tick) return;
+      if (now - current.createdAt < Math.max(MINIMUM_REST_MS, terms.repriceMinRestMs)) return;
+      p.makerLastRepriceAt = now;
+      await this.cancel(current, "maker reprice");
+      return;
+    }
+    if (Object.values(this.checkpoint!.children).some(c => working(c) && this.checkpoint!.parents[c.parentId]?.marketRef === p.marketRef)) return;
+    if (this.heartbeatFailing) { this.refusals.refuse("heartbeat", "no new orders while the venue heartbeat is failing; resting orders expire on the venue"); return; }
+    if (!snapshot) return; // no new commitment while the account view is being retried
+    // Resize at the new price: the proper-bet target there, never more than before.
+    p.targetSize = Math.max(p.filledSize, Math.min(p.targetSize, properBetShares(terms.scale, q, price, lot)));
+    if (this.remaining(p) <= EPS) { this.finish(p, "completed"); return; }
+    const unit = this.makerUnitCost(terms, price);
+    const otherReserved = Object.values(this.checkpoint!.parents).filter(other => other.id !== p.id && active(other) && other.side === "BUY")
+      .reduce((sum, other) => sum + this.reservation(other), 0);
+    let size = floorLot(this.normalize(Math.min(this.remaining(p), Math.max(0, p.budgetUsd - p.filledNotionalUsd - p.feeUsd) / unit,
+      Math.max(0, snapshot.cash - otherReserved) / unit, headroom / unit)), lot);
+    const capacity = checkCapacity({ side: "BUY", desiredSize: size, refPrice: price, book: b, quote: m.quote, risk: this.d.config.risk, enforceMinimumNotional: false, restingMaker: true });
+    if (!capacity.ok) { await this.stopParent(p, "entry no longer passes capacity checks"); return; }
+    size = floorLot(this.normalize(capacity.size), lot);
+    if (!(size > EPS) || size + EPS < m.minOrderSize) { await this.stopParent(p, "remaining entry is below venue minimum"); return; }
+    // The parent commits only what rests; a cash- or cap-limited remainder is not kept in reserve.
+    p.targetSize = p.filledSize + size;
+    // The venue expiry never outlives the deadline; with under a second left the deadline ends the parent.
+    const expiration = Math.floor(p.deadlineAt / 1000);
+    if (expiration * 1000 <= now + 1000) return;
+    await this.place(p, { marketRef: p.marketRef, tokenId: p.tokenId, conditionId: p.conditionId, outcome: p.outcome, side: "BUY", size, limitPrice: price,
+      tif: "GTC", postOnly: true, expiration, purpose: "entry", clientId: "" }, m);
+    const placed = this.checkpoint!.children[p.children[p.children.length - 1]!]!;
+    if (placed.status === "rejected") {
+      p.makerRejections = (p.makerRejections ?? 0) + 1;
+      if (p.makerRejections >= MAKER_MAX_REJECTIONS) { await this.stopParent(p, `venue refused the maker order ${p.makerRejections} times`); return; }
+    } else p.makerRejections = 0;
+    // A refusal is retried on a later supervised pass at a recomputed price, never in a tight loop.
+    p.makerSupervisedAt = this.now(); p.makerOrderState = this.makerOrderState(p);
+    await this.save();
   }
 
   private async place(p: Parent, intent: OrderIntent, m: PredictionExecutionMarket): Promise<void> {
@@ -961,7 +1295,7 @@ export class PredictionExecutor {
     }
     let otherReserved = 0;
     for (const p of Object.values(c.parents).filter(p => p.id !== parent.id && active(p) && p.side === "BUY")) {
-      const reserve = this.remaining(p) * p.maximumPrice;
+      const reserve = this.reservation(p);
       otherReserved += reserve;
       exposure.set(p.marketRef, (exposure.get(p.marketRef) ?? 0) + reserve);
     }
@@ -1000,20 +1334,26 @@ export class PredictionExecutor {
         equity * this.strategyNumber("directionCapPct", 6) / 100 - sameDirection);
     }
     const refs = [...new Set([parent.marketRef, ...[...exposure].filter(([, amount]) => amount > EPS).map(([ref]) => ref)])];
-    const events = new Map(await Promise.all(refs.map(async ref => [ref, await this.rpc("event identity", async () => this.d.adapter.eventRef?.(ref))] as const)));
+    // proper-bet isolates a failed event lookup: an unknown event refuses only the market being
+    // sized, and any other held or reserved market counts as its own event.
+    const isolate = this.properBet;
+    const events = new Map(await Promise.all(refs.map(async ref => {
+      const lookup = this.rpc("event identity", async () => this.d.adapter.eventRef?.(ref));
+      return [ref, isolate ? await lookup.catch(() => undefined) : await lookup] as const;
+    })));
     const event = events.get(parent.marketRef);
     if (!event) return 0;
     let eventExposure = 0;
     for (const [ref, amount] of exposure) {
       if (!(amount > EPS)) continue;
-      const candidate = events.get(ref);
+      const candidate = events.get(ref) ?? (isolate && this.d.adapter.eventRef ? `market:${ref}` : undefined);
       if (!candidate) return 0;
       if (candidate === event) eventExposure += amount;
     }
     const marketCapPct = cfg.marketCapPct === null ? Number.POSITIVE_INFINITY
       : this.strategyNumber("marketCapPct", this.commodities || this.legacySignalAllocation ? 2.5 : Number.POSITIVE_INFINITY);
     if (Number.isFinite(marketCapPct)) headroom = Math.min(headroom, Math.max(0, equity * marketCapPct / 100 - (exposure.get(parent.marketRef) ?? 0)));
-    headroom = Math.min(headroom, Math.max(0, equity * this.strategyNumber("eventCapPct", 5) / 100 - eventExposure));
+    headroom = Math.min(headroom, Math.max(0, equity * this.strategyNumber("eventCapPct", this.properBet ? PROPER_BET_EVENT_CAP_PCT : 5) / 100 - eventExposure));
     return headroom;
   }
 
@@ -1051,8 +1391,33 @@ export class PredictionExecutor {
     }
     this.lastReconciledAt = scanStartedAt;
     c.lastSettlementScanAt = scanStartedAt;
+    this.pruneMakerParents();
     await this.save();
     await this.alertConfirmedFills();
+  }
+
+  /**
+   * Terminal maker parents (proper-bet), their children and settlements leave the checkpoint
+   * three days after they end, once nothing of theirs can reappear in the fill scan. Parents of
+   * other strategies are never pruned.
+   */
+  private pruneMakerParents(): void {
+    const c = this.checkpoint!;
+    const now = this.now();
+    const unsettled = Object.values(c.settlements).filter(fill => !["CONFIRMED", "FAILED"].includes(fill.status));
+    const windowStart = Math.min(c.lastSettlementScanAt ?? c.initializedAt, ...Object.values(c.children).filter(working).map(child => child.createdAt),
+      ...unsettled.map(fill => fill.ts)) - FILL_OVERLAP_MS;
+    for (const p of Object.values(c.parents)) {
+      if (!maker(p) || active(p) || p.terminalAt === undefined || now - p.terminalAt < MAKER_PRUNE_AFTER_MS || p.terminalAt >= windowStart) continue;
+      const childIds = new Set(p.children);
+      if (p.children.some(id => c.children[id] && working(c.children[id]!))) continue;
+      const settlements = Object.entries(c.settlements).filter(([, fill]) => childIds.has(fill.childId));
+      if (settlements.some(([, fill]) => !["CONFIRMED", "FAILED"].includes(fill.status) || fill.ts >= windowStart
+        || (this.d.alerter && fill.status === "CONFIRMED" && fill.alertedAt === undefined))) continue;
+      for (const [id] of settlements) delete c.settlements[id];
+      for (const id of childIds) delete c.children[id];
+      delete c.parents[p.id];
+    }
   }
 
   /** One bad settlement record pins its own order; it no longer aborts the pass for every market. */
@@ -1151,6 +1516,16 @@ export class PredictionExecutor {
       // the venue has already discarded its order-detail record (notably FAKs).
       if (!listed && child.confirmedSize + EPS >= child.intent.size && !this.pendingSettlements(child)) {
         if (this.observeTerminal(child, 5000)) child.status = "terminal";
+        return;
+      }
+      // A resting maker order listed with the same size and remaining quantity has not changed:
+      // the authenticated resting list already proves it open, so its detail read is skipped.
+      const resting = listed ? orders.find(candidate => candidate.id === child.venueId) : undefined;
+      const parent = this.checkpoint!.parents[child.parentId];
+      if (resting && parent && maker(parent) && Math.abs(resting.size - child.intent.size) <= .011
+        && Number.isFinite(resting.filledSize) && Math.abs((resting.size - resting.filledSize) - (child.intent.size - child.observedMatched)) <= EPS) {
+        child.cancelAcceptedAt = undefined; child.notOpenAt = undefined;
+        this.resetTerminalObservations(child);
         return;
       }
       const order = await this.rpc("order state", () => this.d.adapter.executionOrder!(this.d.account, child.venueId!));
@@ -1436,8 +1811,9 @@ export class PredictionExecutor {
         const remaining = this.remaining(p);
         const { targetSize: _target, maximumPrice: _max, minimumPrice: _min, budgetUsd: _budget, minimumEdge: _edge, sportsSignal: _sports, minimumNotional: _minimum,
           children: _children, lastExitDecision: _decision, lastExitEvaluationAt: _evaluated, fakSubmitted: _fak, crossingAt: _crossing, crossingOpenedAt: _opened, minOrderSize: _minSize,
-          inventoryObserved: _inventory, lastValidatedBookAt: _bookTime, ...summary } = p;
-        return { ...summary, remainingSize: remaining, reservedNotionalUsd: active(p) && p.side === "BUY" ? remaining * p.maximumPrice : 0,
+          inventoryObserved: _inventory, lastValidatedBookAt: _bookTime, makerEntry: _maker, makerTick: _tick, makerAsk: _ask, makerLastStepAt: _step, makerLastRepriceAt: _reprice,
+          makerSupervisedAt: _supervised, makerOrderState: _orderState, makerRejections: _rejections, ...summary } = p;
+        return { ...summary, remainingSize: remaining, reservedNotionalUsd: active(p) && p.side === "BUY" ? this.reservation(p) : 0,
           reservedSize: active(p) && p.side === "SELL" ? remaining : 0, childOrderIds: this.children(p).flatMap(child => child.venueId ? [child.venueId] : []),
           metrics: derivePredictionExecutionMetrics({ targetSize: p.targetSize, side: p.side, arrivalBid: p.arrivalBid, arrivalAsk: p.arrivalAsk,
             admittedAt: p.admittedAt, terminalAt: p.terminalAt,

@@ -10,6 +10,7 @@ import { describeTelegramSettings, resolveTelegramSettings } from "../telegram-s
 import { describeWebhookSettings, resolveWebhookSettings } from "../webhook-settings.js";
 import { dirs, loadBotConfig, statePath } from "../paths.js";
 import { resolveQuotientToken } from "../quotient-token.js";
+import { resolveGraphCredentials } from "../local-env.js";
 import { resolveSurplusApiKey } from "../surplus-config.js";
 import { MarketMakeConfigSchema } from "@quotient-forecasting/strategy-market-make";
 import { QuotientSwingConfigSchema } from "@quotient-forecasting/strategy-quotient-swing";
@@ -26,10 +27,18 @@ export async function runBot(botId: string, opts: RunOpts): Promise<void> {
     throw new Error(`Bot ${botId} is assigned to a droplet.\ncassie deploy ${botId} --from-workspace`);
   }
   const account = requireAccount(cfg);
+  // proper-bet reads forecasts from the Quotient graph, not the signals API. Checked before the keystore unlock.
+  const properBet = cfg.strategy.id === "proper-bet";
+  let graph: { uri: string; user: string; password: string; database?: string } | undefined;
+  if (properBet) {
+    const resolved = resolveGraphCredentials();
+    console.log(pc.dim(`graph credential: ${resolved.origins.join(", ")}`));
+    graph = { uri: resolved.uri, user: resolved.user, password: resolved.password, ...(resolved.database ? { database: resolved.database } : {}) };
+  }
   const creds = await buildRuntimeCreds(cfg);
   const polymarketGaslessAuth = await resolvePolymarketGaslessAuth(cfg);
   const twoSidedMaker = cfg.strategy.id === "market-make" && Boolean(cfg.strategy.config.two_sided) && !MarketMakeConfigSchema.parse(cfg.strategy.config).two_sided?.adaptive;
-  const quotientToken = twoSidedMaker ? undefined : (await resolveQuotientToken(botId))?.token;
+  const quotientToken = twoSidedMaker || properBet ? undefined : (await resolveQuotientToken(botId))?.token;
   const telegram = await resolveTelegramSettings(botId, cfg.alerts.telegram);
   console.log(pc.dim(describeTelegramSettings(telegram)));
   const webhook = await resolveWebhookSettings(botId);
@@ -63,6 +72,11 @@ export async function runBot(botId: string, opts: RunOpts): Promise<void> {
     console.log(`Forecast refresh: ${swing.signalPollIntervalMin}m`);
     console.log("Live trading starts after account checks.");
     console.log("Existing operator and safety halts remain in effect.");
+  } else if (properBet) {
+    const pollSec = Number((cfg.strategy.config as Record<string, unknown>).forecastPollSec ?? 60);
+    console.log(`Starting ${botId}: proper-bet on Kalshi.`);
+    console.log(`Position checks: ${Number((cfg.tickIntervalMin * 60).toFixed(4))}s`);
+    console.log(`Forecast refresh: ${Number(pollSec.toFixed(4))}s`);
   } else {
     const signalPollIntervalMin = Number(
       (cfg.strategy.config as Record<string, unknown>).signalPollIntervalMin ?? 5,
@@ -81,6 +95,7 @@ export async function runBot(botId: string, opts: RunOpts): Promise<void> {
     statePath: statePath(botId),
     controlSocket: join(dirs.run(), `${botId}.sock`),
     quotientToken,
+    graph,
     telegramToken: telegram.token,
     telegramChatId: telegram.chatId,
     webhookUrl: webhook.url,

@@ -1,0 +1,103 @@
+# proper-bet
+
+A Cassie strategy for **Kalshi**: Brier proper betting on Q's forecasts.
+
+**Rule.** When Q differs from the Kalshi price, buy `2 × k × (Q − price)` shares on the side
+Q thinks is cheap, where `k = scalePerEquity × equity` (0.12 × $500 = 60; it follows the
+real bankroll every tick). The price is that side's best bid, which is also the limit price,
+and the gap is measured there. Enter once, at the first qualifying forecast, and hold to
+settlement. The strategy never emits exits.
+
+**Universe.** Markets that start within `maxDaysToStart` days: the kickoff for sports, the
+close for everything else. Topics are /accuracy's topic keys, classified by a port of
+trade-signals' `topicOf` (`src/topic.ts`, pinned by `test/topic.test.ts`). Sports must be in
+`sportsSeries`; commodities must be in `commoditySeries` and pass the stricter commodity
+liquidity profile, at most `maxRungsPerEvent` rungs per Kalshi event, under the commodities
+topic cap.
+
+## Each tick
+
+1. Read new committed Kalshi forecasts from the graph feed (`signals.allForecasts`) since the
+   cursor in strategy memory (24 h read-back on first boot). Drop off-record forecasters and
+   refresh reasons, and closed markets.
+2. Keep the configured topics and series.
+3. Keep markets inside the window and before their cutoff: `kickoff − stopBeforeKickoffSec`
+   (sports) or `close − stopBeforeCloseMin` (others). Commodities also need
+   `close − now ≥ minHoursToClose`, checked again at every evaluation.
+4. The latest such forecast is the market's current Q. A forecast at least as new as the
+   current Q that puts the market past its cutoff, beyond the window, inside
+   `minHoursToClose`, or closed drops the candidate and cancels a working entry admitted on
+   older information. A candidate that reaches its cutoff is dropped and its working entry
+   canceled too. These cancels repeat each tick until the executor snapshot shows the parent
+   canceling.
+5. A market with a held position, or a parent with any fill, is done for good. Sports: one
+   bet per Kalshi event (both team markets share it), read from positions and the executor
+   snapshot as well as memory. Commodities: at most `maxRungsPerEvent` done or working rungs
+   per event.
+6. A working entry that sees a newer forecast: cancel it when Q flipped,
+   `Q_side − (executor maker price ?? limit) < gapFloorPp`, or the order's end
+   `min(admitted deadline, new cutoff)` is under a minute away. Otherwise re-emit the enter as
+   a Q update: `provenance.qUpdateFor` names the parent, `makerEntry.deadlineAt` is
+   `min(admitted deadline, new cutoff)` (an earlier kickoff or close shortens the order), and
+   the target never grows. The executor recomputes the cap from the new Q. A Q update counts
+   as delivered only when the executor answers with that parent's id; a refusal or a thrown
+   admission leaves it unsent, and the next tick sends it again while the parent is active.
+   A parent that is already fully filled gets no Q update.
+7. Every other candidate is qualified at most once per 5 minutes: one batched
+   `marketStats` read for all of them, then the side's order book for the survivors.
+   - Side = YES when `q − yesBid ≥ yesAsk − q`, else NO; price = `yesBid` or `1 − yesAsk`.
+   - Qualifies when the gap at that price is at least `gapFloorPp`.
+   - Liquidity gate: spread, side price band, ask depth within 2c of the side's best ask,
+     24 h volume, and the bet as a share of 24 h volume.
+   - Larger gaps take the headroom first. Shares are capped by `maxBetPct`, `eventCapPct`,
+     `topicCapPct` and cash less working orders, and skipped below one lot.
+8. Each `enter` carries `limitPrice` (the side's bid) and `provenance.makerEntry`
+   (`packages/core/src/engine/maker-entry.ts`): the floor, `k`, target shares, step and
+   reprice timing, the deadline `min(now + lifetimeHours, cutoff)`, and the series maker fee
+   rate (0.0175 × multiplier on any series whose fee type charges makers, else 0; 0.0175
+   when the read fails). The executor works it as a post-only bid that steps up to
+   `min(ask − tick, Q_side − floor)`.
+
+An emitted entry holds its market for 15 minutes until the executor snapshot shows the
+parent; an outright refusal frees it at once. A parent that ends with zero fills (deadline,
+restart, pause, outage) lets the market qualify again on a later evaluation.
+
+## Config
+
+| key | meaning | default |
+|---|---|---|
+| `gapFloorPp` | minimum `Q_side − bid`, probability points | 5 |
+| `scalePerEquity` | `k = scalePerEquity × equity` | 0.12 |
+| `maxDaysToStart` | window to kickoff (sports) or close | 5 |
+| `topics` | /accuracy topic keys to trade (sports, politics, elections, mentions, geopolitics, economy, tech-business, commodities, crypto, equities, culture, other) | sports, geopolitics, elections, tech-business, politics, commodities |
+| `sportsSeries` | Kalshi sports series | KXWTAMATCH, KXNCAAMBGAME, KXNFLGAME, KXNBAGAME, KXNHLGAME |
+| `commoditySeries` | Kalshi commodity series | KXCOPPERD, KXCOPPERW, KXCOPPERMON, KXWTI, KXWTIW, KXNATGASD, KXNATGASW, KXNATGASMON, KXGOLDD, KXGOLDW |
+| `liquidity.default` | `maxSpreadC`, `sidePriceMin`, `sidePriceMax`, `minOppositeDepth2cUsd`, `minVolume24h` (contracts), `maxParticipationPct` | 5, 0.05, 0.95, 25, 100, 5 |
+| `liquidity.commodities` | the same keys plus `maxRungsPerEvent`, `minHoursToClose` | 3, 0.15, 0.85, 100, 1000, 2, 2, 2 |
+| `topicCapPct` | topic exposure cap, % of equity (held at cost + working orders) | `{ "commodities": 40 }` |
+| `maxBetPct` | one bet's `shares × price`, % of equity | 3 |
+| `eventCapPct` | one Kalshi event's exposure, % of equity; the executor reads it too | 6 |
+| `order` | `stepEveryMin`, `stepTicks`, `repriceMinRestSec`, `lifetimeHours`, `stopBeforeKickoffSec`, `stopBeforeCloseMin` | 10, 1, 60, 24, 120, 60 |
+| `forecastPollSec` | graph feed poll interval | 60 |
+| `excludeForecasters` | forecasters off Q's record | quotient-ai-sports-member-rescore, quotient-ai-sports-live, quotient-tennis-v1-inmatch |
+| `excludeRefreshReasons` | refresh reasons off Q's record | sports_member_rescore, sports_live |
+| `dryRun` | log each would-be bet; emit nothing | false |
+
+Every object is strict. The executor's legacy-allocation keys (`dailyBudgetUsd`,
+`positionBudgetPct`, `allocationMode`, `entrySpreadPp`, `maxEntrySpreadPp`,
+`minExitDepth2cUsd`, `marketCapPct`) are refused, because any of them switches the executor
+into legacy allocation.
+
+## Logs
+
+One line per emitted entry (`entry YES <ticker>: q=… vs bid …, gap …pp, N shares @ …, until …,
+forecast …`, with the same fields as structured data), one per cancel or Q update, and one
+per tick that evaluated markets, with the skip reasons counted.
+
+## Tests
+
+`strategies/proper-bet/test/`: `strategy.test.ts` (full ticks against a fake feed, venue and
+executor snapshot), `working-entries.test.ts` (Q update delivery, deadlines, cutoff and
+newer-forecast stops), `schema.test.ts`, and `topic.test.ts` with its fixture
+`fixtures/topic-parity.json` (real Kalshi graph rows plus edge cases, expected topics from
+trade-signals' own `accuracyTopic`).

@@ -10,6 +10,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseBotConfig, parsePolymarketGaslessAuth, consoleLogger, type RuntimeCreds } from "@quotient-forecasting/cassie-core";
 import { BotService } from "./service.js";
+import { graphConnectionFromEnv } from "./graph-forecast-feed.js";
 import { serveControl } from "./control.js";
 import { requireRegion } from "./region.js";
 import { dashboardSampleMinutesFromEnv } from "./dashboard/sampler.js";
@@ -81,7 +82,9 @@ async function main(): Promise<void> {
     deploymentId: process.env.CASSIE_DEPLOYMENT_ID,
     version: VERSION,
     buildId: installedBuildId(),
-    quotientToken: required("QUOTIENT_API_TOKEN"),
+    // proper-bet reads forecasts from the Quotient graph instead of the signals API.
+    quotientToken: config.strategy.id === "proper-bet" ? process.env.QUOTIENT_API_TOKEN || undefined : required("QUOTIENT_API_TOKEN"),
+    graph: graphConnectionFromEnv(config.strategy.id),
     telegramToken: process.env.TELEGRAM_BOT_TOKEN,
     telegramChatId: process.env.TELEGRAM_CHAT_ID,
     webhookUrl: process.env.CASSIE_WEBHOOK_URL,

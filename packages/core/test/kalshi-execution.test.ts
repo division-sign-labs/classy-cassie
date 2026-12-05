@@ -154,6 +154,81 @@ describe("Kalshi durable execution boundary", () => {
     await expect(conflict.adapter.openOrders(acct)).rejects.toThrow("conflicting");
   });
 
+  it("records the 2026-12-04 venue verification for the batched market and series reads", () => {
+    expect(harness().adapter.verifiedAgainst).toBe("2026-12-04");
+  });
+
+  it("reads market stats in chunks of 50 tickers and parses quotes, volume, open interest and close time", async () => {
+    const tickers = Array.from({ length: 120 }, (_, i) => `KXNBAGAME-26DEC04-T${i}`);
+    const { adapter, calls } = harness(call => {
+      if (call.url.pathname !== "/trade-api/v2/markets") return undefined;
+      const asked = call.url.searchParams.get("tickers")!.split(",");
+      return { cursor: "", markets: [...asked.map((ticker, i) => i === 0 && ticker.endsWith("T0")
+        ? { ticker, event_ticker: "KXNBAGAME-26DEC04", status: "active", yes_bid_dollars: "0.0000", yes_ask_dollars: "1.0000", volume_24h: 12, open_interest: 3,
+          close_time: "2026-12-05T03:00:00Z" }
+        : { ticker, event_ticker: "KXNBAGAME-26DEC04", status: "active", yes_bid_dollars: "0.4100", yes_ask_dollars: "0.4300", volume_24h_fp: "7499.51",
+          open_interest_fp: "6527.17", close_time: "2026-12-05T03:00:00Z", fractional_trading_enabled: true }),
+      { ticker: "NOT-ASKED", status: "active", yes_bid_dollars: "0.5" }] };
+    });
+    const stats = await adapter.marketStats([...tickers, tickers[3]!, "  "]);
+    const requests = calls.filter(c => c.url.pathname === "/trade-api/v2/markets");
+    expect(requests.map(c => c.url.searchParams.get("tickers")!.split(",").length)).toEqual([50, 50, 20]);
+    expect(requests.every(c => [...c.url.searchParams.keys()].join() === "tickers")).toBe(true);
+    expect(stats).toHaveLength(120);
+    expect(stats.find(s => s.marketRef === "NOT-ASKED")).toBeUndefined();
+    // A 0 bid and a 1 ask are empty sides, not prices; legacy volume and open-interest fields still parse.
+    expect(stats[0]).toEqual({ marketRef: tickers[0], status: "active", volume24h: 12, openInterest: 3, closeTime: Date.parse("2026-12-05T03:00:00Z") });
+    expect(stats[1]).toEqual({ marketRef: tickers[1], status: "active", yesBid: .41, yesAsk: .43, volume24h: 7499.51, openInterest: 6527.17,
+      closeTime: Date.parse("2026-12-05T03:00:00Z"), fractionalTrading: true });
+    // The batch also fills the event cache, so exposure caps need no extra market read.
+    expect(await adapter.eventRef(tickers[7]!)).toBe("kalshi:KXNBAGAME-26DEC04");
+    expect(calls.filter(c => c.url.pathname.startsWith("/trade-api/v2/markets/"))).toHaveLength(0);
+  });
+
+  it("parses and caches a series fee schedule, and retries a failed lookup only after a minute", async () => {
+    let fail = true;
+    const { adapter, calls } = harness(call => {
+      if (call.url.pathname === "/trade-api/v2/series/KXNBAGAME") return { series: { ticker: "KXNBAGAME", fee_type: "quadratic_with_maker_fees", fee_multiplier: 1 } };
+      if (call.url.pathname === "/trade-api/v2/series/KXCOPPERD") return fail ? new Response("{}", { status: 503 }) : { series: { ticker: "KXCOPPERD", fee_type: "quadratic", fee_multiplier: 0.5 } };
+      if (call.url.pathname === "/trade-api/v2/series/KXBAD") return { series: { ticker: "KXBAD", fee_type: "", fee_multiplier: 1 } };
+    });
+    const series = (ticker: string) => calls.filter(c => c.url.pathname === `/trade-api/v2/series/${ticker}`).length;
+    const [first, concurrent] = await Promise.all([adapter.seriesFee("KXNBAGAME"), adapter.seriesFee("KXNBAGAME")]);
+    expect(first).toEqual({ feeType: "quadratic_with_maker_fees", feeMultiplier: 1 });
+    expect(concurrent).toEqual(first);
+    expect(await adapter.seriesFee("KXNBAGAME")).toEqual(first);
+    expect(series("KXNBAGAME")).toBe(1);
+    expect(await adapter.seriesFee("KXBAD")).toBeUndefined();
+    const now = vi.spyOn(Date, "now");
+    try {
+      const t0 = Date.parse("2026-12-04T15:00:00Z");
+      now.mockReturnValue(t0);
+      expect(await adapter.seriesFee("KXCOPPERD")).toBeUndefined();
+      fail = false;
+      now.mockReturnValue(t0 + 30_000);
+      expect(await adapter.seriesFee("KXCOPPERD")).toBeUndefined();
+      expect(series("KXCOPPERD")).toBe(1);
+      now.mockReturnValue(t0 + 61_000);
+      expect(await adapter.seriesFee("KXCOPPERD")).toEqual({ feeType: "quadratic", feeMultiplier: 0.5 });
+      expect(series("KXCOPPERD")).toBe(2);
+    } finally { now.mockRestore(); }
+  });
+
+  it("shares one positions scan across a pass's token balances; a refresh or a fill forces a new scan", async () => {
+    const { adapter, calls } = harness(call => call.url.pathname.endsWith("/portfolio/positions")
+      ? { market_positions: [{ ticker: marketRef, position_fp: "-3.25", market_exposure_dollars: "1.8525" }] } : undefined);
+    const scans = () => calls.filter(c => c.url.pathname.endsWith("/portfolio/positions")).length;
+    await adapter.positions(acct);
+    expect(await adapter.tokenBalance(acct, token("NO"))).toBe(3.25);
+    expect(await adapter.tokenBalance(acct, token("YES"))).toBe(0);
+    expect(scans()).toBe(1);
+    expect(await adapter.tokenBalance(acct, token("NO"), { refresh: true })).toBe(3.25);
+    expect(scans()).toBe(2);
+    adapter.invalidateTokenBalance(token("NO"));
+    await Promise.all([adapter.tokenBalance(acct, token("NO")), adapter.tokenBalance(acct, token("YES"))]);
+    expect(scans()).toBe(3);
+  });
+
   it("distinguishes definitive post-only rejection from ambiguous network/server failures", async () => {
     const { adapter } = harness(() => new Response('{"code":"invalid_order","details":"post only cross"}', { status: 400 }));
     await adapter.executionMarket(marketRef, "NO");

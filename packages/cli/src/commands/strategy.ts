@@ -307,6 +307,12 @@ export async function runStrategy(botId: string, opts: StrategyOptions = {}): Pr
         `(see strategies/underdog-ladder/README.md); edit that file and restart the bot`,
     );
   }
+  if (cfg.strategy.id === "proper-bet") {
+    throw new Error(
+      `${botId} runs proper-bet — its settings live under strategy.config in ${botConfigPath(botId)} ` +
+        `(see strategies/proper-bet/README.md); edit that file and redeploy or restart the bot`,
+    );
+  }
   if (cfg.strategy.id !== "signals" && cfg.strategy.id !== "flip-flat") {
     throw new Error(`bot "${botId}" runs the unsupported "${cfg.strategy.id}" strategy`);
   }
