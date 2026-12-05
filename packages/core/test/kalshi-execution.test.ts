@@ -155,7 +155,7 @@ describe("Kalshi durable execution boundary", () => {
   });
 
   it("records the 2026-12-04 venue verification for the batched market and series reads", () => {
-    expect(harness().adapter.verifiedAgainst).toBe("2026-12-04");
+    expect(harness().adapter.verifiedAgainst).toBe("2026-12-05");
   });
 
   it("reads market stats in chunks of 50 tickers and parses quotes, volume, open interest and close time", async () => {

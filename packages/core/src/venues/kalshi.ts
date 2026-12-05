@@ -117,9 +117,16 @@ export function kalshiSigningPayload(timestampMs: string, method: string, path: 
   return `${timestampMs}${method.toUpperCase()}${path}`;
 }
 
+/**
+ * Sign with the algorithm of the parsed key, per Kalshi's docs: RSA keys use RSA-PSS with
+ * SHA-256 (salt length = digest length); Ed25519 keys (RFC 8032) sign the same payload
+ * directly, with no prehash. Both return standard base64.
+ */
 export function signKalshiRequest(privateKey: KeyObject, timestampMs: string, method: string, path: string): string {
-  const payload = kalshiSigningPayload(timestampMs, method, path);
-  return cryptoSign("sha256", Buffer.from(payload, "utf8"), {
+  const payload = Buffer.from(kalshiSigningPayload(timestampMs, method, path), "utf8");
+  if (privateKey.asymmetricKeyType === "ed25519") return cryptoSign(null, payload, privateKey).toString("base64");
+  if (privateKey.asymmetricKeyType !== "rsa") throw new Error(`kalshi private key: unsupported key type ${privateKey.asymmetricKeyType ?? "unknown"}`);
+  return cryptoSign("sha256", payload, {
     key: privateKey,
     padding: cryptoConstants.RSA_PKCS1_PSS_PADDING,
     saltLength: cryptoConstants.RSA_PSS_SALTLEN_DIGEST,
@@ -127,9 +134,9 @@ export function signKalshiRequest(privateKey: KeyObject, timestampMs: string, me
 }
 
 /**
- * Normalize an RSA private key — multi-line PEM (PKCS#8 or PKCS#1) or an
- * already-normalized base64 line — to single-line base64 PKCS#8 DER, the only
- * form stored in the keystore and RuntimeCreds.
+ * Normalize an RSA or Ed25519 private key — multi-line PEM (PKCS#8, or PKCS#1 for RSA) or
+ * an already-normalized base64 line — to single-line base64 PKCS#8 DER, the only form
+ * stored in the keystore and RuntimeCreds.
  */
 export function normalizeKalshiPrivateKey(input: string): string {
   const trimmed = input.trim();
@@ -143,8 +150,11 @@ export function normalizeKalshiPrivateKey(input: string): string {
   } catch (err) {
     const message = (err as NodeJS.ErrnoException).code === "ERR_MISSING_PASSPHRASE"
       ? "the key is passphrase-encrypted — export an unencrypted key from Kalshi and retry"
-      : `not a valid RSA private key (${(err as Error).message})`;
+      : `not a valid RSA or Ed25519 private key (${(err as Error).message})`;
     throw new Error(`kalshi private key: ${message}`);
+  }
+  if (key.asymmetricKeyType !== "rsa" && key.asymmetricKeyType !== "ed25519") {
+    throw new Error(`kalshi private key: not a valid RSA or Ed25519 private key (got ${key.asymmetricKeyType ?? "unknown"})`);
   }
   return key.export({ format: "der", type: "pkcs8" }).toString("base64");
 }
@@ -348,7 +358,7 @@ function mapOrderStatus(status: string | undefined, remaining: number, initial: 
 export class KalshiAdapter implements VenueAdapter {
   readonly id = "kalshi" as const;
   // 2026-12-04: re-verified for the batched GET /markets?tickers= screen and GET /series/{ticker} fee schedule.
-  readonly verifiedAgainst = "2026-12-04";
+  readonly verifiedAgainst = "2026-12-05";
   readonly supportsNativeTriggers = false;
 
   private readonly opts: AdapterOpts;
