@@ -144,6 +144,14 @@ describe("kalshi config", () => {
     expect(cfg.wallet.address).toBe(BOT_ADDRESS);
   });
 
+  it("accepts a numbered subaccount 1–63 and rejects anything else", () => {
+    const withSub = (subaccount: unknown) => parseBotConfig({ id: "bot-k", venue: "kalshi",
+      account: { venue: "kalshi", keyId: "0b7e4a1c-1111-2222-3333-444455556666", subaccount } });
+    expect(withSub(5).account).toMatchObject({ venue: "kalshi", subaccount: 5 });
+    expect(withSub(0).account).toMatchObject({ subaccount: 0 });
+    for (const bad of [64, -1, 1.5, "5"]) expect(() => withSub(bad)).toThrow();
+  });
+
   it("still rejects an account from another venue", () => {
     expect(() =>
       parseBotConfig({

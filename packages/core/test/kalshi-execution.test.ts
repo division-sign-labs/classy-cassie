@@ -36,6 +36,42 @@ const row = (changes: Record<string, unknown> = {}) => ({ order_id: "o1", ticker
   book_side: "ask", outcome_side: "no", initial_count_fp: "2.50", remaining_count_fp: "2.50", fill_count_fp: "0.00",
   yes_price_dollars: ".429", status: "resting", ...changes });
 
+// A bot funded in a numbered Kalshi subaccount must name it on every portfolio call: order and
+// fill lists default to all subaccounts and the rest to the primary (kalshi-pb, 2026-12-05).
+describe("Kalshi subaccount", () => {
+  const sub5 = { venue: "kalshi" as const, keyId: "test", subaccount: 5 };
+  it("names the account's subaccount on reads, order creation and cancellation", async () => {
+    const { adapter, calls } = harness(call => {
+      const path = call.url.pathname;
+      if (path.endsWith("/portfolio/balance")) return { balance: 48333, balance_dollars: "483.3330" };
+      if (path.endsWith("/portfolio/positions")) return { market_positions: [], cursor: "" };
+      if (path.endsWith("/portfolio/fills")) return { fills: [], cursor: "" };
+      if (path.endsWith("/portfolio/orders") && call.method === "GET") return { orders: [], cursor: "" };
+      if (path.endsWith("/portfolio/orders/o1")) return { order: row() };
+      if (call.method === "POST") return { order_id: "o1", fill_count: "0", remaining_count: "2.50" };
+      if (call.method === "DELETE") return { order_id: "o1", reduced_by: "2.50" };
+    });
+    expect((await adapter.balances(sub5))[0]).toMatchObject({ total: 483.333 });
+    await adapter.positions(sub5);
+    await adapter.fills(sub5, 0);
+    await adapter.openOrders(sub5);
+    await adapter.executionOrder(sub5, "o1");
+    await adapter.executionMarket(marketRef, "NO");
+    await adapter.placeOrderWithLifecycle(sub5, intent({ expiration: Math.floor(Date.now() / 1000) + 120 }), { onPrepared: async () => {} });
+    expect(await adapter.cancelOrderChecked(sub5, "o1")).toEqual({ status: "canceled" });
+    const portfolio = calls.filter(c => c.url.pathname.includes("/portfolio/") && c.method !== "POST");
+    expect(portfolio.length).toBe(6);
+    for (const c of portfolio) expect([c.method, c.url.pathname, c.url.searchParams.get("subaccount")]).toEqual([c.method, c.url.pathname, "5"]);
+    expect(calls.find(c => c.method === "POST")!.body.subaccount).toBe(5);
+  });
+
+  it("defaults to the primary subaccount", async () => {
+    const { adapter, calls } = harness(() => ({ balance: 1, balance_dollars: "0.0100" }));
+    await adapter.balances(acct);
+    expect(calls[0]!.url.searchParams.get("subaccount")).toBe("0");
+  });
+});
+
 describe("Kalshi durable execution boundary", () => {
   it("returns exact NO outcome book, market identity, subcent grid and fractional minimum", async () => {
     const { adapter } = harness();

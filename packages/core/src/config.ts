@@ -226,8 +226,10 @@ export const VenueAccountSchema = z.discriminatedUnion("venue", [
   }),
   z.object({
     venue: z.literal("kalshi"),
-    /** Kalshi API key id (UUID, non-secret). The RSA private key lives in the keystore. */
+    /** Kalshi API key id (UUID, non-secret). The private key (RSA or Ed25519) lives in the keystore. */
     keyId: z.string().min(1),
+    /** Kalshi subaccount to trade: 0 (default) is the primary, 1–63 are numbered subaccounts. */
+    subaccount: z.number().int().min(0).max(63).optional(),
   }),
 ]);
 

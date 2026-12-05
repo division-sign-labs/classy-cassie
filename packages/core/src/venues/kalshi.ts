@@ -123,6 +123,15 @@ export function countToFp(size: number): string | null {
 }
 
 /**
+ * The account's Kalshi subaccount: 0 is the primary, 1–63 are numbered subaccounts. Every
+ * portfolio read and write names it, because Kalshi's defaults differ by endpoint (balance,
+ * positions, create and cancel default to 0; order and fill lists default to all subaccounts).
+ */
+export function kalshiSubaccount(acct: VenueAccount): number {
+  return acct.venue === "kalshi" ? acct.subaccount ?? 0 : 0;
+}
+
+/**
  * Wait before retrying a 429. Kalshi sends X-RateLimit-Reset (seconds until the bucket is full,
  * to the millisecond) and no Retry-After; without the header, back off 750 ms per attempt.
  */
@@ -393,8 +402,8 @@ export class KalshiAdapter implements VenueAdapter {
   private readonly seriesFees = new Map<string, { fee?: SeriesFee; retryAt: number }>();
   private readonly seriesFeePending = new Map<string, Promise<SeriesFee | undefined>>();
   private positionsMemo?: { at: number; positions: Position[] };
-  private balanceMemo?: { at: number; balances: Balance[] };
-  private balancePending?: Promise<Balance[]>;
+  private balanceMemo?: { at: number; subaccount: number; balances: Balance[] };
+  private balancePending?: { subaccount: number; read: Promise<Balance[]> };
   private lastBalanceRequestAt = 0;
   private positionsPending?: Promise<Position[]>;
   /** A scan that started before the last invalidation never becomes the shared memo. */
@@ -560,29 +569,35 @@ export class KalshiAdapter implements VenueAdapter {
    * Concurrent readers share one request and a balance younger than BALANCE_MIN_INTERVAL_MS is
    * reused, so the balance bucket's once-per-second limit holds within one process.
    */
-  async balances(_acct: VenueAccount): Promise<Balance[]> {
+  async balances(acct: VenueAccount): Promise<Balance[]> {
+    const subaccount = kalshiSubaccount(acct);
     const memo = this.balanceMemo;
-    if (memo && Date.now() - memo.at < BALANCE_MIN_INTERVAL_MS) return memo.balances.map((b) => ({ ...b }));
-    this.balancePending ??= this.readBalance().finally(() => { this.balancePending = undefined; });
-    return (await this.balancePending).map((b) => ({ ...b }));
+    if (memo && memo.subaccount === subaccount && Date.now() - memo.at < BALANCE_MIN_INTERVAL_MS) return memo.balances.map((b) => ({ ...b }));
+    let pending = this.balancePending;
+    if (!pending || pending.subaccount !== subaccount) {
+      const read: Promise<Balance[]> = (pending?.read.catch(() => undefined) ?? Promise.resolve()).then(() => this.readBalance(subaccount))
+        .finally(() => { if (this.balancePending?.read === read) this.balancePending = undefined; });
+      pending = this.balancePending = { subaccount, read };
+    }
+    return (await pending.read).map((b) => ({ ...b }));
   }
 
-  private async readBalance(): Promise<Balance[]> {
+  private async readBalance(subaccount: number): Promise<Balance[]> {
     const wait = this.lastBalanceRequestAt + BALANCE_MIN_INTERVAL_MS - Date.now();
     if (wait > 0) await new Promise((r) => setTimeout(r, wait));
     this.lastBalanceRequestAt = Date.now();
     const res = await this.request<{ balance?: number; balance_dollars?: string | number }>(
       "GET",
       "/portfolio/balance",
-      { auth: true },
+      { auth: true, query: { subaccount } },
     );
     const cash = res.balance_dollars !== undefined ? parseFp(res.balance_dollars) : (res.balance ?? 0) / 100;
     const balances: Balance[] = [{ asset: "USD", total: cash, available: cash }];
-    this.balanceMemo = { at: Date.now(), balances };
+    this.balanceMemo = { at: Date.now(), subaccount, balances };
     return balances;
   }
 
-  async positions(_acct: VenueAccount): Promise<Position[]> {
+  async positions(acct: VenueAccount): Promise<Position[]> {
     const startedAt = Date.now();
     const out: Position[] = [];
     let cursor: string | undefined;
@@ -590,7 +605,7 @@ export class KalshiAdapter implements VenueAdapter {
       const res = await this.request<{ market_positions?: KalshiMarketPosition[]; cursor?: string }>(
         "GET",
         "/portfolio/positions",
-        { auth: true, query: { limit: 200, cursor, count_filter: "position", subaccount: 0 } },
+        { auth: true, query: { limit: 200, cursor, count_filter: "position", subaccount: kalshiSubaccount(acct) } },
       );
       for (const row of res.market_positions ?? []) {
         const p = mapKalshiPosition(row);
@@ -784,9 +799,9 @@ export class KalshiAdapter implements VenueAdapter {
     return d;
   }
 
-  private async readOrder(id: string): Promise<KalshiOrderRow | null> {
+  private async readOrder(id: string, subaccount: number): Promise<KalshiOrderRow | null> {
     try {
-      const res = await this.request<{ order?: KalshiOrderRow }>("GET", `/portfolio/orders/${encodeURIComponent(id)}`, { auth: true, query: { subaccount: 0 } });
+      const res = await this.request<{ order?: KalshiOrderRow }>("GET", `/portfolio/orders/${encodeURIComponent(id)}`, { auth: true, query: { subaccount } });
       if (!res.order || res.order.order_id !== id || !res.order.ticker) throw new Error("invalid Kalshi order lookup identity");
       this.rememberOrder(res.order);
       return res.order;
@@ -796,8 +811,8 @@ export class KalshiAdapter implements VenueAdapter {
     }
   }
 
-  async executionOrder(_acct: VenueAccount, orderId: string): Promise<PredictionOrderState | null> {
-    const row = await this.readOrder(orderId);
+  async executionOrder(acct: VenueAccount, orderId: string): Promise<PredictionOrderState | null> {
+    const row = await this.readOrder(orderId, kalshiSubaccount(acct));
     if (!row) return null;
     const { size, remaining, matched } = orderCounts(row);
     const status: PredictionOrderState["status"] = row.status === "resting" && remaining > 0 ? "open"
@@ -807,12 +822,12 @@ export class KalshiAdapter implements VenueAdapter {
     return { orderId, status, size, matchedSize: matched, observedAt: Date.now() };
   }
 
-  async openOrders(_acct: VenueAccount): Promise<Order[]> {
+  async openOrders(acct: VenueAccount): Promise<Order[]> {
     const out: Order[] = [];
     let cursor: string | undefined;
     do {
       const res = await this.request<{ orders?: KalshiOrderRow[]; cursor?: string }>("GET", "/portfolio/orders", {
-        auth: true, query: { status: "resting", limit: 200, cursor, subaccount: 0 },
+        auth: true, query: { status: "resting", limit: 200, cursor, subaccount: kalshiSubaccount(acct) },
       });
       for (const row of res.orders ?? []) {
         const d = this.rememberOrder(row), { size, remaining, matched } = orderCounts(row);
@@ -827,7 +842,8 @@ export class KalshiAdapter implements VenueAdapter {
     return out;
   }
 
-  async fills(_acct: VenueAccount, sinceTs: number): Promise<Fill[]> {
+  async fills(acct: VenueAccount, sinceTs: number): Promise<Fill[]> {
+    const subaccount = kalshiSubaccount(acct);
     const out: Fill[] = [];
     let cursor: string | undefined;
     do {
@@ -837,7 +853,7 @@ export class KalshiAdapter implements VenueAdapter {
         count_fp?: string | number; count?: number; yes_price_dollars?: string | number; yes_price?: number;
         fee_cost?: string | number; created_time?: string; ts?: number;
       }>; cursor?: string }>("GET", "/portfolio/fills", { auth: true,
-        query: { min_ts: Math.max(0, Math.floor(sinceTs / 1000)), limit: 200, cursor, subaccount: 0 } });
+        query: { min_ts: Math.max(0, Math.floor(sinceTs / 1000)), limit: 200, cursor, subaccount } });
       for (const f of res.fills ?? []) {
         const ts = f.created_time ? Date.parse(f.created_time) : f.ts !== undefined ? f.ts * 1000 : NaN;
         if (!Number.isFinite(ts)) throw new Error("invalid Kalshi fill timestamp");
@@ -848,7 +864,7 @@ export class KalshiAdapter implements VenueAdapter {
         // to recover our UUID-tagged outcome after process restart.
         let saved = f.order_id ? this.orderDirections.get(f.order_id) : undefined;
         if (!saved && f.order_id && f.fee_cost !== undefined && !taggedDirection(f.client_order_id)) {
-          const row = await this.readOrder(f.order_id);
+          const row = await this.readOrder(f.order_id, subaccount);
           if (!row) throw new Error(`Kalshi fill order ${f.order_id} is unavailable for reconciliation`);
           saved = this.orderDirections.get(f.order_id);
         }
@@ -884,7 +900,7 @@ export class KalshiAdapter implements VenueAdapter {
     return this.submitOrder(acct, intent, hooks);
   }
 
-  private async submitOrder(_acct: VenueAccount, intent: OrderIntent, hooks?: OrderLifecycleHooks): Promise<OrderAck> {
+  private async submitOrder(acct: VenueAccount, intent: OrderIntent, hooks?: OrderLifecycleHooks): Promise<OrderAck> {
     const outcome = intent.outcome ?? "YES", identity = outcomeIdentity(intent.marketRef, outcome);
     if ((intent.tokenId && intent.tokenId !== identity.tokenId) || (intent.conditionId && intent.conditionId !== identity.conditionId)) throw new Error("Kalshi order outcome identity mismatch");
     if (!Number.isFinite(intent.limitPrice) || !(intent.limitPrice > 0 && intent.limitPrice < 1)) throw new Error("invalid Kalshi limit price");
@@ -910,7 +926,7 @@ export class KalshiAdapter implements VenueAdapter {
       // UUID carrying side/outcome so authenticated reads can reconstruct it.
       client_order_id: hooks ? executionClientId({ ...intent, outcome }) : intent.clientId,
       side: bookSide, count, price: Number(yesPrice.toFixed(6)).toFixed(Math.max(2, (Number(yesPrice.toFixed(6)).toString().split(".")[1] ?? "").length)),
-      time_in_force: timeInForce, self_trade_prevention_type: "taker_at_cross", subaccount: 0,
+      time_in_force: timeInForce, self_trade_prevention_type: "taker_at_cross", subaccount: kalshiSubaccount(acct),
       ...(intent.postOnly !== undefined ? { post_only: intent.postOnly } : {}),
       ...(intent.expiration !== undefined ? { expiration_time: intent.expiration } : {}),
       ...(hooks ? { cancel_order_on_pause: true } : {}),
@@ -938,13 +954,14 @@ export class KalshiAdapter implements VenueAdapter {
       tokenId: identity.tokenId, ...(hooks ? { preparedHash } : {}) };
   }
 
-  async cancelOrderChecked(_acct: VenueAccount, id: string): Promise<PredictionCancellationResult> {
+  async cancelOrderChecked(acct: VenueAccount, id: string): Promise<PredictionCancellationResult> {
+    const subaccount = kalshiSubaccount(acct);
     const cached = this.orderDirections.get(id);
-    const marketRef = cached?.marketRef ?? (await this.readOrder(id))?.ticker;
+    const marketRef = cached?.marketRef ?? (await this.readOrder(id, subaccount))?.ticker;
     if (!marketRef) return { status: "not-canceled", reason: "order unavailable for authoritative cancellation" };
     try {
       const res = await this.throttled(() => this.request<{ order_id?: string; reduced_by?: string | number }>("DELETE", `/portfolio/events/orders/${encodeURIComponent(id)}`, {
-        auth: true, query: { market_ticker: marketRef, subaccount: 0 },
+        auth: true, query: { market_ticker: marketRef, subaccount },
       }));
       const reduced = Number(res.reduced_by);
       return res.order_id === id && res.reduced_by !== undefined && Number.isFinite(reduced) && reduced >= 0
@@ -963,7 +980,7 @@ export class KalshiAdapter implements VenueAdapter {
     }
     // Legacy callers address the default exchange shard directly. The durable
     // executor uses cancelOrderChecked, which resolves the market for routing.
-    const res = await this.throttled(() => this.request<{ order_id?: string; reduced_by?: string | number }>("DELETE", `/portfolio/events/orders/${encodeURIComponent(id)}`, { auth: true }));
+    const res = await this.throttled(() => this.request<{ order_id?: string; reduced_by?: string | number }>("DELETE", `/portfolio/events/orders/${encodeURIComponent(id)}`, { auth: true, query: { subaccount: kalshiSubaccount(acct) } }));
     if (res.order_id !== id || res.reduced_by === undefined || !Number.isFinite(Number(res.reduced_by)) || Number(res.reduced_by) < 0) throw new Error("Kalshi cancellation unconfirmed");
   }
 

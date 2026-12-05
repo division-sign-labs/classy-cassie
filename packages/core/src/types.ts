@@ -277,6 +277,8 @@ export type VenueAccount =
        * the master EOA generated at init stays local-only bot identity.
        */
       keyId: string;
+      /** Kalshi subaccount the bot trades: 0 (default) is the primary, 1–63 are numbered subaccounts. */
+      subaccount?: number;
     }
   | {
       venue: "fixture";

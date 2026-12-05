@@ -1169,6 +1169,11 @@ deploy when the graph read fails.
 "strategy": { "id": "proper-bet", "config": { "dryRun": true } }
 ```
 
+To trade a numbered Kalshi subaccount, add `"subaccount": <1–63>` to the bot's `account`
+object (the default 0 is the primary). Every balance, position, order and fill call names it.
+Kalshi keeps a subaccount's cash per exchange index, and an order draws on its market's index,
+so fund the index that holds most of the cash.
+
 Deploy to a US region with `cassie deploy <botId> --from-workspace`. Deploy resumes the bot
 as soon as the preflights pass, so the first deploy runs with `"dryRun": true`: the bot
 logs each would-be bet (market, side, shares, limit, deadline) and places nothing. The
