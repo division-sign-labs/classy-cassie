@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import { MemoryStateStore } from "../src/state.js";
 import { parseBotConfig } from "../src/config.js";
 import { Engine } from "../src/engine/engine.js";
+import { VENUE_FORBIDDEN_REASON } from "../src/engine/prediction-execution.js";
 import type { Action, Fill, Logger, MarketStats, Order, OrderAck, OrderBook, OrderIntent, OrderLifecycleHooks, Position, PredictionExecutionMarket,
   PredictionOrderState, SeriesFee, SignalSource, Strategy, StrategyActionResult, StrategyContext, VenueAccount, VenueAdapter } from "../src/types.js";
 
@@ -53,6 +54,8 @@ class MakerVenue implements VenueAdapter {
   readonly failingEvents = new Set<string>();
   cash = 1000;
   rejectNext = 0;
+  /** The next submissions fail with HTTP 403, as Kalshi does for a subaccount without permission. */
+  forbidNext = 0;
   /** Cancellations that fail with a timeout before the venue takes one. */
   cancelFailures = 0;
   cancelAttempts = 0;
@@ -99,6 +102,11 @@ class MakerVenue implements VenueAdapter {
     await hooks.onPrepared({ preparedHash: `prepared-${this.attempts.length + 1}`, tokenId: intent.tokenId!, conditionId: intent.conditionId, outcome: intent.outcome });
     const external = this.books.get(intent.marketRef) ?? {};
     const crossing = intent.side === "BUY" ? external.ask !== undefined && intent.limitPrice >= external.ask - 1e-9 : external.bid !== undefined && intent.limitPrice <= external.bid + 1e-9;
+    if (this.forbidNext > 0) {
+      this.forbidNext -= 1;
+      this.attempts.push({ at: this.clock.now, intent: { ...intent }, rejected: true });
+      throw Object.assign(new Error('kalshi POST /trade-api/v2/portfolio/events/orders → 403: {"error":{"code":"PERMISSION_DENIED_FOR_SUBTRADER"}}'), { status: 403, submissionRejected: true });
+    }
     const rejected = intent.postOnly === true && (crossing || this.rejectNext > 0);
     this.attempts.push({ at: this.clock.now, intent: { ...intent }, rejected });
     if (rejected) {
@@ -498,6 +506,20 @@ describe("proper-bet maker entries on Kalshi in the engine", () => {
     for (let i = 1; i < times.length; i++) expect(times[i]! - times[i - 1]!).toBeGreaterThanOrEqual(20_000);
     expect(g.venue.attempts.every(a => a.intent.postOnly === true && a.intent.limitPrice < 0.50)).toBe(true);
     expect(await g.parent()).toMatchObject({ status: "canceled", cancelReason: "venue refused the maker order 5 times" });
+  });
+
+  // kalshi-pb, 2026-12-05: subaccount 5 has no permission for daily gold markets, and the parent
+  // retried a 403 every ~25 s until it hit the five-refusal limit.
+  it("ends a forbidden maker entry on the first 403", async () => {
+    const h = harness();
+    h.venue.forbidNext = 100;
+    await h.enter(0.60);
+    await h.run(180_000);
+    expect(h.venue.attempts).toHaveLength(1);
+    expect(h.venue.placements).toHaveLength(0);
+    const parent = await h.parent();
+    expect(parent).toMatchObject({ status: "canceled" });
+    expect(parent?.cancelReason).toMatch(new RegExp(`^${VENUE_FORBIDDEN_REASON}: .*PERMISSION_DENIED_FOR_SUBTRADER`));
   });
 });
 

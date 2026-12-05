@@ -29,6 +29,7 @@
 import {
   MakerEntrySchema,
   PROPER_BET_STRATEGY_ID,
+  VENUE_FORBIDDEN_REASON,
   parseMakerEntry,
   properBetShares,
   type Action,
@@ -331,7 +332,15 @@ export class ProperBetStrategy implements Strategy {
       mem.done[ref] = { at: now, eventRef: eventOf(ref, parent), ...(topic ? { topic } : {}), ...(c ? { cutoffAt: c.cutoffAt } : {}) };
     };
     for (const pos of ctx.positions) if (pos.size > EPS) markDone(pos.marketRef);
-    for (const p of parents) if (p.filledSize > EPS) markDone(p.marketRef, p);
+    for (const p of parents) {
+      if (p.filledSize > EPS) markDone(p.marketRef, p);
+      // A venue that forbids the order (a Kalshi subaccount without permission for the market)
+      // refuses every retry, so the market is not admitted again.
+      else if (p.cancelReason?.startsWith(VENUE_FORBIDDEN_REASON) && !mem.done[p.marketRef]) {
+        ctx.log.info(`not retrying ${p.marketRef}: ${p.cancelReason}`, { marketRef: p.marketRef, parentId: p.id });
+        markDone(p.marketRef, p);
+      }
+    }
 
     const active = new Map<string, Parent>();
     for (const p of parents) if (isActive(p)) active.set(p.marketRef, p);

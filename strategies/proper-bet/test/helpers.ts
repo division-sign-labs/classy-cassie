@@ -49,6 +49,7 @@ export interface ParentInit {
   provenance?: Record<string, unknown>;
   makerPrice?: number;
   arrivalBid?: number;
+  cancelReason?: string;
 }
 
 export interface World {
@@ -181,6 +182,7 @@ export function parent(p: ParentInit): Record<string, unknown> {
     priorMarketSize: 0, childOrderIds: [], reason: "test", urgent: false,
     ...(p.provenance ? { provenance: p.provenance } : {}), ...(p.makerPrice !== undefined ? { makerPrice: p.makerPrice } : {}),
     ...(p.arrivalBid !== undefined ? { arrivalBid: p.arrivalBid } : {}),
+    ...(p.cancelReason !== undefined ? { cancelReason: p.cancelReason } : {}),
   };
 }
 

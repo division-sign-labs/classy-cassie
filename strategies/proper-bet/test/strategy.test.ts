@@ -4,7 +4,7 @@
 // liquidity gate, one bet per event, commodity rungs and the 40% cap, re-admission rules,
 // working-entry Q updates, dry run, and pending-entry dedupe.
 import { describe, expect, it } from "vitest";
-import { parseMakerEntry } from "@quotient-forecasting/cassie-core";
+import { VENUE_FORBIDDEN_REASON, parseMakerEntry } from "@quotient-forecasting/cassie-core";
 import { MEMORY_KEYS, ProperBetStrategy } from "../src/index.js";
 import { DAY, HOUR, MIN, NOW, MemoryMap, cancels, ctxFor, enters, forecast, parent, position, world, type Mkt } from "./helpers.js";
 
@@ -340,6 +340,24 @@ describe("proper-bet re-admission", () => {
     w.forecasts.push(forecast({ ref: NBA_LAL, q: 0.70, at: NOW + 2 * HOUR - MIN }));
     expect(enters(await s.tick(ctxFor(w)))).toHaveLength(0);
     expect(await w.memory.get<Record<string, unknown>>(MEMORY_KEYS.done)).toHaveProperty(NBA_LAL);
+  });
+
+  // kalshi-pb, 2026-12-05: Kalshi refused subaccount 5's gold orders with 403
+  // PERMISSION_DENIED_FOR_SUBTRADER; re-admitting every 5 minutes only repeats the refusal.
+  it("never re-admits a market the venue forbids", async () => {
+    const w = world({ markets: { [NBA_LAL]: { yesBid: 0.50, yesAsk: 0.52 } }, forecasts: [forecast({ ref: NBA_LAL, q: 0.60 })] });
+    const s = new ProperBetStrategy();
+    expect(enters(await s.tick(ctxFor(w)))).toHaveLength(1);
+    w.parents = [parent({ ref: NBA_LAL, status: "canceled", filledSize: 0, admittedAt: NOW + 1000,
+      cancelReason: `${VENUE_FORBIDDEN_REASON}: kalshi POST → 403: PERMISSION_DENIED_FOR_SUBTRADER` })];
+    for (const t of [6, 30, 90]) {
+      w.now = NOW + t * MIN;
+      expect(enters(await s.tick(ctxFor(w)))).toHaveLength(0);
+    }
+    w.parents = [];
+    w.now = NOW + 2 * HOUR;
+    w.forecasts.push(forecast({ ref: NBA_LAL, q: 0.70, at: NOW + 2 * HOUR - MIN }));
+    expect(enters(await s.tick(ctxFor(w)))).toHaveLength(0);
   });
 });
 

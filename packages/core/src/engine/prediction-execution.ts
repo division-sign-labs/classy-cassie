@@ -58,6 +58,12 @@ const MAKER_SUPERVISE_MAX_MS = 25_000;
 const MAKER_DEADLINE_GUARD_MS = 60_000;
 /** Consecutive refused maker submissions before the parent stops instead of retrying. */
 const MAKER_MAX_REJECTIONS = 5;
+/**
+ * Cancel-reason prefix for a maker entry the venue forbids (HTTP 403), such as a Kalshi
+ * subaccount without permission for a market (PERMISSION_DENIED_FOR_SUBTRADER). A retry cannot
+ * succeed, so the parent ends on the first refusal and the strategy does not admit it again.
+ */
+export const VENUE_FORBIDDEN_REASON = "venue forbids this order";
 /** proper-bet's eventCapPct when its config omits the key: the strategy schema's default (strategies/proper-bet/src/schema.ts). */
 const PROPER_BET_EVENT_CAP_PCT = 6;
 /** Terminal maker parents leave the checkpoint after this long (outside the fill-reconcile window). */
@@ -206,6 +212,8 @@ interface Child {
   /** A settlement record that contradicts this order; stops its parent, never the account. */
   settlementError?: string;
   error?: string;
+  /** HTTP status of a failed submission, when the venue gave one. */
+  errorStatus?: number;
   /** Set when a signed POST failed ambiguously; cleared by adoption or rejection. */
   unknownSince?: number;
   unknownPasses?: number;
@@ -1214,6 +1222,9 @@ export class PredictionExecutor {
     await this.place(p, { marketRef: p.marketRef, tokenId: p.tokenId, conditionId: p.conditionId, outcome: p.outcome, side: "BUY", size, limitPrice: price,
       tif: "GTC", postOnly: true, expiration, purpose: "entry", clientId: "" }, m);
     const placed = this.checkpoint!.children[p.children[p.children.length - 1]!]!;
+    if (placed.status === "rejected" && placed.errorStatus === 403) {
+      await this.stopParent(p, `${VENUE_FORBIDDEN_REASON}: ${(placed.error ?? "").slice(0, 200)}`); return;
+    }
     if (placed.status === "rejected") {
       p.makerRejections = (p.makerRejections ?? 0) + 1;
       if (p.makerRejections >= MAKER_MAX_REJECTIONS) { await this.stopParent(p, `venue refused the maker order ${p.makerRejections} times`); return; }
@@ -1262,6 +1273,8 @@ export class PredictionExecutor {
       const rejected = stoppedBeforePost || (error as { submissionRejected?: boolean })?.submissionRejected === true || !child.preparedHash;
       child.status = rejected ? "rejected" : "unknown";
       child.error = String(error);
+      const status = (error as { status?: unknown })?.status;
+      if (typeof status === "number") child.errorStatus = status;
       // An ambiguous POST reserves only this market until the venue shows whether it landed.
       if (!rejected) { child.unknownSince = this.now(); child.unknownPasses = 0; }
       await this.save();
