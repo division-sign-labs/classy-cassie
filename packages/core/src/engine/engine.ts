@@ -852,6 +852,7 @@ export class Engine {
       throw new Error("manual orders require legacy execution mode; adaptive signals bots manage orders through their strategy");
     }
     await assertPredictionExecutionSettled(this.d.state);
+    await this.startFillCursor();
     const { book, quote } = await this.quoteFor(p.marketRef, p.outcome);
     const refPrice = p.limitPrice ?? quote.mid;
     const risk = {
@@ -1077,9 +1078,24 @@ export class Engine {
   // Fills, TTL, dead man's switch
   // -------------------------------------------------------------------------
 
+  /**
+   * Start the fill cursor at the bot's first tick or first manual order, whichever comes
+   * first. The venue account's earlier fills are not the bot's own: with manual history they
+   * would each raise a fill alert, and Kalshi no longer serves old orders, so their lookups
+   * failed reconciliation on every tick. Returns true when it started the cursor just now.
+   */
+  private async startFillCursor(): Promise<boolean> {
+    const saved = await this.d.state.get(StateKeys.lastFillTs);
+    if (saved !== null && saved !== undefined) return false;
+    await this.d.state.set(StateKeys.lastFillTs, String(this.now()));
+    return true;
+  }
+
   private async reconcileFills(seq: number): Promise<void> {
     const { adapter, account, state, botId } = this.d;
-    const since = Number((await state.get(StateKeys.lastFillTs)) ?? "0");
+    // A new bot has placed nothing before its cursor starts, so there is nothing to read yet.
+    if (await this.startFillCursor()) return;
+    const since = Number(await state.get(StateKeys.lastFillTs));
     const fills = await adapter.fills(account, since);
     if (fills.length === 0) return;
     let maxTs = since;

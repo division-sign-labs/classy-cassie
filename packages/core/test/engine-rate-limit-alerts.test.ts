@@ -1,6 +1,6 @@
 // packages/core/test/engine-rate-limit-alerts.test.ts
 import { describe, expect, it, vi } from "vitest";
-import { silentLogger } from "@quotient-forecasting/cassie-core";
+import { StateKeys, silentLogger } from "@quotient-forecasting/cassie-core";
 import { Engine } from "../src/engine/engine.js";
 import { VenueRateLimitedError } from "../src/venues/transient.js";
 import { buildFixtureEngine } from "./helpers.js";
@@ -23,6 +23,7 @@ function sdkLimit(cursor: number) {
 describe("rate-limit alert deduplication", () => {
   it("groups SDK and local limits across tick stages and restart, preserving every error", async () => {
     const f = fixture();
+    await f.state.set(StateKeys.lastFillTs, "0"); // past the first tick, whose cursor start reads no fills
     const fills = vi.spyOn(f.venue, "fills").mockRejectedValue(sdkLimit(1789840042));
     const orders = vi.spyOn(f.venue, "openOrders").mockRejectedValue(new VenueRateLimitedError("orders", 30_000));
     expect((await f.engine.tick()).errors).toBe(3);
@@ -56,6 +57,7 @@ describe("rate-limit alert deduplication", () => {
 
   it("still alerts independently on non-rate-limit errors during a cooldown incident", async () => {
     const f = fixture();
+    await f.state.set(StateKeys.lastFillTs, "0"); // past the first tick, whose cursor start reads no fills
     vi.spyOn(f.venue, "fills").mockRejectedValue(new VenueRateLimitedError("orders", 30_000));
     vi.spyOn(f.venue, "openOrders").mockRejectedValue(new Error("order identity mismatch"));
     await f.engine.tick();

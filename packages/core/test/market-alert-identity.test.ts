@@ -1,6 +1,6 @@
 // packages/core/test/market-alert-identity.test.ts
 import { describe, expect, it, vi } from "vitest";
-import { Engine, silentLogger, type Action } from "@quotient-forecasting/cassie-core";
+import { Engine, StateKeys, silentLogger, type Action } from "@quotient-forecasting/cassie-core";
 import { buildFixtureEngine } from "./helpers.js";
 
 describe("legacy market alert identity", () => {
@@ -46,6 +46,7 @@ describe("legacy market alert identity", () => {
 
   it("uses venue fill identity when there is no local order record", async () => {
     const h = buildFixtureEngine();
+    await h.state.set(StateKeys.lastFillTs, "0"); // past the first tick, whose cursor baseline skips history
     vi.spyOn(h.venue, "fills").mockResolvedValue([{ id: "external-fill", orderId: "external-order", marketRef: "fx-yes-1",
       tokenId: "fx-no-1", conditionId: "condition", outcome: "NO", side: "SELL", size: 1, price: 0.7, ts: Date.now() }]);
     await h.engine.tick();
