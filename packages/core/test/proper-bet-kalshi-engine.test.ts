@@ -56,6 +56,13 @@ class MakerVenue implements VenueAdapter {
   rejectNext = 0;
   /** The next submissions fail with HTTP 403, as Kalshi does for a subaccount without permission. */
   forbidNext = 0;
+  /**
+   * Contracts offered at the external ask: a crossing order buys at most this many, the level is
+   * used up (the ask moves one cent higher) and the rest of the order rests at its price.
+   */
+  askSize = Number.POSITIVE_INFINITY;
+  /** The next submissions stop before their POST: the prepared order names another token. */
+  prepareMismatchNext = 0;
   /** Cancellations that fail with a timeout before the venue takes one. */
   cancelFailures = 0;
   cancelAttempts = 0;
@@ -99,6 +106,10 @@ class MakerVenue implements VenueAdapter {
   async quote(marketRef: string) { return (await this.executionMarket(marketRef, "YES")).quote; }
 
   async placeOrderWithLifecycle(_account: VenueAccount, intent: OrderIntent, hooks: OrderLifecycleHooks): Promise<OrderAck> {
+    if (this.prepareMismatchNext > 0) {
+      this.prepareMismatchNext -= 1;
+      await hooks.onPrepared({ preparedHash: "prepared-mismatch", tokenId: "another-token", conditionId: intent.conditionId, outcome: intent.outcome });
+    }
     await hooks.onPrepared({ preparedHash: `prepared-${this.attempts.length + 1}`, tokenId: intent.tokenId!, conditionId: intent.conditionId, outcome: intent.outcome });
     const external = this.books.get(intent.marketRef) ?? {};
     const crossing = intent.side === "BUY" ? external.ask !== undefined && intent.limitPrice >= external.ask - 1e-9 : external.bid !== undefined && intent.limitPrice <= external.bid + 1e-9;
@@ -107,7 +118,7 @@ class MakerVenue implements VenueAdapter {
       this.attempts.push({ at: this.clock.now, intent: { ...intent }, rejected: true });
       throw Object.assign(new Error('kalshi POST /trade-api/v2/portfolio/events/orders → 403: {"error":{"code":"PERMISSION_DENIED_FOR_SUBTRADER"}}'), { status: 403, submissionRejected: true });
     }
-    const rejected = intent.postOnly === true && (crossing || this.rejectNext > 0);
+    const rejected = (intent.postOnly === true && crossing) || this.rejectNext > 0;
     this.attempts.push({ at: this.clock.now, intent: { ...intent }, rejected });
     if (rejected) {
       this.rejectNext = Math.max(0, this.rejectNext - 1);
@@ -117,7 +128,10 @@ class MakerVenue implements VenueAdapter {
     this.placements.push({ orderId, intent: { ...intent }, at: this.clock.now });
     this.events.push(`place:${orderId}:${intent.side}:${intent.tif}`);
     this.orders.set(orderId, { intent: { ...intent }, matched: 0, status: "open", createdAt: this.clock.now });
-    if (crossing) this.confirm(orderId, intent.size, intent.side === "BUY" ? external.ask : external.bid);
+    if (crossing) {
+      this.confirm(orderId, Math.min(intent.size, this.askSize), intent.side === "BUY" ? external.ask : external.bid);
+      if (intent.side === "BUY" && intent.size > this.askSize && external.ask !== undefined) this.books.set(intent.marketRef, { ...external, ask: Math.round((external.ask + 0.01) * 1e6) / 1e6 });
+    }
     const order = this.orders.get(orderId)!;
     if (intent.tif === "FAK" && order.status === "open") order.status = "canceled";
     return { orderId, clientId: intent.clientId, tokenId: intent.tokenId, status: order.matched >= intent.size ? "filled" : "open",
@@ -676,5 +690,107 @@ describe("proper-bet executor review fixes", () => {
     expect(await h.parent()).toMatchObject({ id, status: "active", filledSize: 3, makerCap: 0.57, makerPrice: 0.54 });
     expect(h.prices()).toEqual([0.50, 0.54]);
     expect(h.sizes()).toEqual([9, 6]);
+  });
+});
+
+describe("proper-bet entries at the ask on Kalshi in the engine", () => {
+  const TAKE = { take: true, makerFeeRate: 0.07 };
+
+  it("buys at the external ask with one limit order sized at the ask, and finishes when it fills", async () => {
+    const h = harness();
+    await h.enter(0.60, { terms: TAKE });
+    expect(h.venue.placements).toHaveLength(1);
+    // 60 × 2 × (0.60 − 0.50) = 12 contracts at the 0.50 ask.
+    expect(h.venue.placements[0]!.intent).toMatchObject({ side: "BUY", limitPrice: 0.50, size: 12, tif: "GTC", postOnly: false, expiration: DEADLINE / 1000 });
+    expect(h.logs.some(line => line.includes("prediction entry at the ask admitted"))).toBe(true);
+    await h.run(120_000);
+    expect(h.venue.attempts).toHaveLength(1);
+    expect(await h.parent()).toMatchObject({ status: "completed", filledSize: 12 });
+  });
+
+  it("refuses an entry when Q − ask is under the floor", async () => {
+    const h = harness();
+    await h.enter(0.54, { terms: TAKE });
+    expect(h.venue.attempts).toHaveLength(0);
+    expect(h.logs.some(line => line.includes(`enter refused for ${REF}: gap at the ask is below the floor`))).toBe(true);
+  });
+
+  it("rests what the ask does not fill at its price, never reprices it and never sends a second order", async () => {
+    const h = harness();
+    h.venue.askSize = 5;
+    await h.enter(0.60, { terms: TAKE });
+    h.venue.books.set(REF, { bid: 0.40, ask: 0.53 });
+    await h.run(30 * 60_000);
+    expect(h.venue.attempts).toHaveLength(1);
+    expect(h.venue.events.filter(e => e.startsWith("cancel:"))).toHaveLength(0);
+    expect(await h.parent()).toMatchObject({ status: "active", filledSize: 5, makerPrice: 0.50 });
+  });
+
+  it("ends the entry when the venue refuses its order, without a retry", async () => {
+    const h = harness();
+    h.venue.rejectNext = 1;
+    await h.enter(0.60, { terms: TAKE });
+    await h.run(120_000);
+    expect(h.venue.attempts).toHaveLength(1);
+    expect(await h.parent()).toMatchObject({ status: "canceled", filledSize: 0 });
+  });
+
+  it("cancels the resting remainder when a newer Q puts its price under the floor", async () => {
+    const h = harness();
+    h.venue.askSize = 5;
+    await h.enter(0.60, { terms: TAKE });
+    const id = (await h.parent()).id;
+    h.clock.now += 20_000;
+    await h.act(h.enterAction(0.54, { qTs: h.clock.now, qUpdateFor: id, terms: TAKE }));
+    await h.settle();
+    expect(h.venue.events).toContain("cancel:order-1");
+    expect(await h.parent()).toMatchObject({ status: "canceled", filledSize: 5, qHeld: 0.54,
+      cancelReason: "gap at the working price fell below the floor on a newer forecast" });
+    expect(h.venue.attempts).toHaveLength(1);
+  });
+
+  it("keeps the remainder resting at its size when a newer, lower Q still clears the floor at its price", async () => {
+    const h = harness();
+    h.venue.askSize = 5;
+    await h.enter(0.60, { terms: TAKE });
+    const id = (await h.parent()).id;
+    h.clock.now += 20_000;
+    // 60 × 2 × (0.58 − 0.50) = 9 < 5 filled + 7 resting; the order still rests, uncut.
+    await h.act(h.enterAction(0.58, { qTs: h.clock.now, qUpdateFor: id, terms: TAKE }));
+    await h.run(10 * 60_000);
+    expect(h.venue.events.filter(e => e.startsWith("cancel:"))).toHaveLength(0);
+    expect(h.venue.attempts).toHaveLength(1);
+    expect(await h.parent()).toMatchObject({ status: "active", filledSize: 5, qHeld: 0.58 });
+  });
+
+  it("keeps the remainder resting when another trader bids above Q − floor", async () => {
+    const h = harness();
+    h.venue.askSize = 5;
+    await h.enter(0.60, { terms: TAKE });
+    h.venue.books.set(REF, { bid: 0.56, ask: 0.58 });
+    await h.run(10 * 60_000);
+    expect(h.venue.events.filter(e => e.startsWith("cancel:"))).toHaveLength(0);
+    expect(await h.parent()).toMatchObject({ status: "active", filledSize: 5, makerPrice: 0.50 });
+  });
+
+  it("buys a sub-cent ask on a one-cent grid with a limit one tick up, never under the ask", async () => {
+    const h = harness();
+    h.venue.books.set(REF, { bid: 0.05, ask: 0.058 });
+    await h.enter(0.30, { terms: TAKE });
+    // Sized at the 0.06 limit: 60 × 2 × (0.30 − 0.06) = 28; Kalshi fills the offer at 0.058.
+    expect(h.venue.placements[0]!.intent).toMatchObject({ limitPrice: 0.06, size: 28, postOnly: false });
+    await h.run(60_000);
+    expect(await h.parent()).toMatchObject({ status: "completed", filledSize: 28 });
+  });
+
+  it("sends its one order on a later pass when a submission stopped before the POST", async () => {
+    const h = harness();
+    h.venue.prepareMismatchNext = 1;
+    await h.enter(0.60, { terms: TAKE });
+    expect(h.venue.attempts).toHaveLength(0);
+    expect(await h.parent()).toMatchObject({ status: "active", filledSize: 0 });
+    await h.run(120_000);
+    expect(h.venue.attempts).toHaveLength(1);
+    expect(await h.parent()).toMatchObject({ status: "completed", filledSize: 12 });
   });
 });

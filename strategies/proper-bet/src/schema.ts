@@ -1,7 +1,7 @@
 // strategies/proper-bet/src/schema.ts
 // Config for the proper-bet strategy (Kalshi): buy 2·k·(Q − price) shares on the side Q
-// thinks is cheap when the gap at that side's bid is at least gapFloorPp, enter once, hold to
-// settlement. Every object is strict: an unknown key is a config error, and the executor's
+// thinks is cheap when the gap at the entry price (the side's ask by default, see
+// order.entryAt) is at least gapFloorPp, enter once, hold to settlement. Every object is strict: an unknown key is a config error, and the executor's
 // legacy-allocation keys (dailyBudgetUsd, positionBudgetPct, allocationMode, entrySpreadPp,
 // maxEntrySpreadPp, minExitDepth2cUsd, marketCapPct) are refused, because any of them at the
 // top level of strategy.config switches the executor into legacy allocation. The executor
@@ -58,10 +58,16 @@ export const CommodityLiquiditySchema = z.object({
 }).strict().refine((p) => p.sidePriceMin <= p.sidePriceMax, { message: "sidePriceMin must not exceed sidePriceMax", path: ["sidePriceMin"] });
 
 export const OrderSchema = z.object({
-  /** Step the resting bid up after this many minutes without a fill. */
+  /**
+   * Entry price. "ask": buy at the side's best ask when Q − ask ≥ the floor, with one limit
+   * order that takes what sellers offer there and rests any remainder at that price. "bid":
+   * post-only at the side's best bid when Q − bid ≥ the floor, stepped up by the fields below.
+   */
+  entryAt: z.enum(["ask", "bid"]).default("ask"),
+  /** "bid" only: step the resting bid up after this many minutes without a fill. */
   stepEveryMin: z.number().positive().default(10),
   stepTicks: z.number().int().positive().max(10).default(1),
-  /** Minimum rest before any reprice (step or follow the bid). */
+  /** "bid" only: minimum rest before any reprice (step or follow the bid). */
   repriceMinRestSec: z.number().nonnegative().default(60),
   /** An entry order lives at most this long... */
   lifetimeHours: z.number().positive().default(24),
@@ -72,7 +78,7 @@ export const OrderSchema = z.object({
 }).strict();
 
 export const ProperBetConfigSchema = z.object({
-  /** Minimum gap between Q and the side's bid, in probability points. */
+  /** Minimum gap between Q and the entry price (order.entryAt), in probability points. */
   gapFloorPp: z.number().positive().max(50).default(5),
   /** k = scalePerEquity × equity (0.12 → k = 60 at $500); target shares = k × 2 × gap. */
   scalePerEquity: z.number().positive().default(0.12),

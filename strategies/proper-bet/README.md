@@ -4,8 +4,8 @@ A Cassie strategy for **Kalshi**: Brier proper betting on Q's forecasts.
 
 **Rule.** When Q differs from the Kalshi price, buy `2 × k × (Q − price)` shares on the side
 Q thinks is cheap, where `k = scalePerEquity × equity` (0.12 × $500 = 60; it follows the
-real bankroll every tick). The price is that side's best bid, which is also the limit price,
-and the gap is measured there. Enter once, at the first qualifying forecast, and hold to
+real bankroll every tick). The price is that side's best ask, which is also the limit price,
+and the gap is measured there (`order.entryAt: "bid"` measures and prices at the best bid). Enter once, at the first qualifying forecast, and hold to
 settlement. The strategy never emits exits.
 
 **Universe.** Markets that start within `maxDaysToStart` days: the kickoff for sports, the
@@ -51,12 +51,18 @@ topic cap.
      24 h volume, and the bet as a share of 24 h volume.
    - Larger gaps take the headroom first. Shares are capped by `maxBetPct`, `eventCapPct`,
      `topicCapPct` and cash less working orders, and skipped below one lot.
-8. Each `enter` carries `limitPrice` (the side's bid) and `provenance.makerEntry`
-   (`packages/core/src/engine/maker-entry.ts`): the floor, `k`, target shares, step and
-   reprice timing, the deadline `min(now + lifetimeHours, cutoff)`, and the series maker fee
-   rate (0.0175 × multiplier on any series whose fee type charges makers, else 0; 0.0175
-   when the read fails). The executor works it as a post-only bid that steps up to
-   `min(ask − tick, Q_side − floor)`.
+8. Each `enter` carries `limitPrice` (the side's ask) and `provenance.makerEntry`
+   (`packages/core/src/engine/maker-entry.ts`): the floor, `k`, target shares, the deadline
+   `min(now + lifetimeHours, cutoff)`, `take: true`, and the fee rate to reserve: the taker
+   rate, 0.07 × the series multiplier (0.07 when the read fails). The executor sends one
+   limit order at the current ask (rounded up to the tick) while that price is at most
+   `Q_side − floor`. It buys what is offered there. Any remainder rests at that price until
+   the deadline, and it is never repriced or sent again. The remainder ends early in four
+   cases: a newer forecast leaves less than the floor at its price, a newer forecast's cutoff
+   comes earlier, the portfolio caps shrink below it, or the bot pauses, restarts or stops.
+   With `order.entryAt: "bid"` the entry carries `take: false`, step and reprice timing,
+   and the maker fee rate (0.0175 × multiplier on series that charge makers, else 0). The
+   executor then works a post-only bid that steps up to `min(ask − tick, Q_side − floor)`.
 
 An emitted entry holds its market for 15 minutes until the executor snapshot shows the
 parent; an outright refusal frees it at once. A parent that ends with zero fills (deadline,
@@ -66,7 +72,7 @@ restart, pause, outage) lets the market qualify again on a later evaluation.
 
 | key | meaning | default |
 |---|---|---|
-| `gapFloorPp` | minimum `Q_side − bid`, probability points | 5 |
+| `gapFloorPp` | minimum `Q_side − price` at the entry price, probability points | 5 |
 | `scalePerEquity` | `k = scalePerEquity × equity` | 0.12 |
 | `maxDaysToStart` | window to kickoff (sports) or close | 5 |
 | `topics` | /accuracy topic keys to trade (sports, politics, elections, mentions, geopolitics, economy, tech-business, commodities, crypto, equities, culture, other) | sports, geopolitics, elections, tech-business, politics, commodities |
@@ -77,7 +83,7 @@ restart, pause, outage) lets the market qualify again on a later evaluation.
 | `topicCapPct` | topic exposure cap, % of equity (held at cost + working orders) | `{ "commodities": 40 }` |
 | `maxBetPct` | one bet's `shares × price`, % of equity | 3 |
 | `eventCapPct` | one Kalshi event's exposure, % of equity; the executor reads it too | 6 |
-| `order` | `stepEveryMin`, `stepTicks`, `repriceMinRestSec`, `lifetimeHours`, `stopBeforeKickoffSec`, `stopBeforeCloseMin` | 10, 1, 60, 24, 120, 60 |
+| `order` | `entryAt` (`ask` or `bid`), `stepEveryMin`, `stepTicks`, `repriceMinRestSec` (the last three for `bid` only), `lifetimeHours`, `stopBeforeKickoffSec`, `stopBeforeCloseMin` | ask, 10, 1, 60, 24, 120, 60 |
 | `forecastPollSec` | graph feed poll interval | 60 |
 | `excludeForecasters` | forecasters off Q's record | quotient-ai-sports-member-rescore, quotient-ai-sports-live, quotient-tennis-v1-inmatch |
 | `excludeRefreshReasons` | refresh reasons off Q's record | sports_member_rescore, sports_live |
@@ -90,7 +96,7 @@ into legacy allocation.
 
 ## Logs
 
-One line per emitted entry (`entry YES <ticker>: q=… vs bid …, gap …pp, N shares @ …, until …,
+One line per emitted entry (`entry YES <ticker>: q=… vs ask …, gap …pp, N shares @ …, until …,
 forecast …`, with the same fields as structured data), one per cancel or Q update, and one
 per tick that evaluated markets, with the skip reasons counted.
 

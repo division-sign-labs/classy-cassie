@@ -3,7 +3,7 @@
 // floored to the lot step (1 contract, or 0.01 where Kalshi fractional trading is on), then
 // capped by USD headrooms (maxBetPct, event cap, topic cap, cash) measured on shares × price.
 
-import { makerFeePerContract, properBetShares, type SeriesFee } from "@quotient-forecasting/cassie-core";
+import { KALSHI_TAKER_FEE_RATE, makerFeePerContract, properBetShares, type SeriesFee } from "@quotient-forecasting/cassie-core";
 
 /** Kalshi's maker fee coefficient on P·(1−P) for series that charge makers. */
 export const KALSHI_MAKER_FEE_RATE = 0.0175;
@@ -37,7 +37,12 @@ export function makerFeeRateFor(fee: SeriesFee): number {
   return fee.feeType.includes("maker") ? KALSHI_MAKER_FEE_RATE * fee.feeMultiplier : 0;
 }
 
-/** USD to reserve for `shares` at `price` plus the maker fee, rounded up to the cent. */
+/** Taker fee rate for a series: 0.07 × multiplier, whatever its maker-fee type. */
+export function takerFeeRateFor(fee: SeriesFee): number {
+  return KALSHI_TAKER_FEE_RATE * fee.feeMultiplier;
+}
+
+/** USD to reserve for `shares` at `price` plus the fee at `makerFeeRate`, rounded up to the cent. */
 export function entryNotional(shares: number, price: number, makerFeeRate: number): number {
   const usd = shares * (price + makerFeePerContract(makerFeeRate, price));
   return Math.ceil(usd * 100 - 1e-6) / 100;

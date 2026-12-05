@@ -1133,7 +1133,7 @@ alternate complete versioned strategy document.
 
 Brier proper betting on Q's Kalshi forecasts. When Q differs from the Kalshi price, the bot
 buys `2 × k × (Q − price)` shares on the side Q thinks is cheap, with `k = 0.12 × equity`
-(60 at $500, recomputed every tick). The price is that side's best bid and the gap is
+(60 at $500, recomputed every tick). The price is that side's best ask and the gap is
 measured there; a bet needs a gap of at least 5pp. One entry per market at the first
 qualifying forecast, held to settlement; the strategy never exits.
 
@@ -1144,12 +1144,24 @@ natural gas, gold series) pass a stricter liquidity gate, at most 2 rungs per ev
 40% of equity. Sports bets also sit under the 2% per-market sports cap. The full config is
 in `strategies/proper-bet/README.md`.
 
-**Orders.** Each bet is a post-only bid at the side's best bid. Unfilled, it steps up one
-tick every 10 minutes, follows a rising bid, and never prices above
-`min(ask − 1 tick, Q_side − 5pp)`. When the bid rises above that cap, or a newer forecast
-leaves less than 5pp at the working price, the order is canceled. Size only shrinks on a
-reprice. The order ends at the earliest of 24 h, kickoff − 2 min, or close − 60 min; that
-time goes to Kalshi as `expiration_time`, so the order dies even when the bot is down.
+**Orders.** Each bet is one limit order at the side's best ask, sent only while
+`ask ≤ Q_side − 5pp`. It buys what sellers offer at that price at once, like a limit order
+at the app's price. A sub-cent ask on a one-cent grid gets a limit one cent up, which still
+fills at the ask. Any remainder rests at the same price; it is never repriced or sent
+again. The bot reserves Kalshi's taker fee, `0.07 × multiplier × P × (1 − P)` per contract.
+The order ends at the earliest of 24 h, kickoff − 2 min, or close − 60 min; that time goes
+to Kalshi as `expiration_time`, so the order dies even when the bot is down. A remainder
+also ends when:
+- a newer forecast leaves less than 5pp at its price;
+- a newer forecast moves the cutoff earlier;
+- the event or topic caps no longer leave room for it;
+- the bot pauses, restarts or stops.
+
+`"order": { "entryAt": "bid" }` switches to the earlier maker mode. In that mode the bot
+measures the gap at the bid and posts a post-only bid there. The bid steps up one tick
+every 10 minutes, follows a rising bid, and stays at or below
+`min(ask − 1 tick, Q_side − 5pp)`. A maker bid joins the back of the queue, so it fills
+only when a seller comes down to it.
 Partial fills are kept and a market with any fill is done. A market whose order ended with
 zero fills (deadline, restart, `cassie pause`, outage) can qualify again later.
 

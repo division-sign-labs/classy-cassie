@@ -12,10 +12,99 @@ const NBA_LAL = "KXNBAGAME-26DEC04LALDEN-LAL";
 const NBA_DEN = "KXNBAGAME-26DEC04LALDEN-DEN";
 const GOV = "KXGOVSHUT-26DEC07-T1";
 
-describe("proper-bet qualification", () => {
+describe("proper-bet qualification at the ask (default)", () => {
+  it("buys YES at the YES ask when q − ask beats bid − q, sized 2·k·(q − ask) with k = 0.12 × equity", async () => {
+    const w = world({ markets: { [NBA_LAL]: { yesBid: 0.50, yesAsk: 0.52 } }, forecasts: [forecast({ ref: NBA_LAL, q: 0.62, id: "fc-1" })] });
+    const actions = await new ProperBetStrategy().tick(ctxFor(w));
+    const [e] = enters(actions);
+    expect(enters(actions)).toHaveLength(1);
+    // 12 × (0.52 + 0.07 × 0.52 × 0.48) = 6.4497 → 6.45
+    expect(e).toMatchObject({ marketRef: NBA_LAL, side: "YES", limitPrice: 0.52, notional: 6.45 });
+    expect(e!.provenance).toMatchObject({ qSource: "strategy", sleeve: "sports", qHeld: 0.62, forecastId: "fc-1", gapPp: 10, takerFeeRate: 0.07, limitPrice: 0.52 });
+    expect(parseMakerEntry(e!.provenance)).toEqual({
+      floor: 0.05, scale: 60, targetShares: 12, stepEveryMs: 10 * MIN, stepTicks: 1, repriceMinRestMs: 60_000,
+      deadlineAt: NOW + 6 * HOUR - 120_000, makerFeeRate: 0.07, take: true, superviseEveryMs: 20_000,
+    });
+    expect(w.info.some((l) => l.startsWith(`entry YES ${NBA_LAL}: q=0.620 vs ask 0.52`) && l.includes("12 shares"))).toBe(true);
+  });
+
+  it("buys NO at 1 − yesBid when Q thinks NO is cheap", async () => {
+    const w = world({ markets: { [NBA_LAL]: { yesBid: 0.40, yesAsk: 0.42 } }, forecasts: [forecast({ ref: NBA_LAL, q: 0.30 })] });
+    const [e] = enters(await new ProperBetStrategy().tick(ctxFor(w)));
+    expect(e).toMatchObject({ side: "NO", limitPrice: 0.6 });
+    expect(e!.provenance).toMatchObject({ qHeld: 0.7, gapPp: 10 });
+    expect(parseMakerEntry(e!.provenance)!.targetShares).toBe(12); // floor(60 × 2 × 0.10)
+    expect(w.bookCalls).toEqual([`${NBA_LAL}:NO`]);
+  });
+
+  // kalshi-pb, 2026-12-05: Columbus at q 0.40 with the YES book 0.35/0.38 rested a bid at
+  // 0.35. Measured at the ask the gap is 2pp, so there is no bet; at q 0.43 it buys at 0.38.
+  it("measures the gap at the ask: 5pp under Q buys at the ask; 2pp and 4pp do not", async () => {
+    const CBJ = "KXNHLGAME-26DEC07CBJTB-CBJ";
+    const at = (q: number) => world({ markets: { [CBJ]: { yesBid: 0.35, yesAsk: 0.38 } }, forecasts: [forecast({ ref: CBJ, q })] });
+    expect(enters(await new ProperBetStrategy().tick(ctxFor(at(0.40))))).toHaveLength(0);
+    expect(enters(await new ProperBetStrategy().tick(ctxFor(at(0.42))))).toHaveLength(0);
+    const [e] = enters(await new ProperBetStrategy().tick(ctxFor(at(0.43))));
+    expect(e).toMatchObject({ marketRef: CBJ, side: "YES", limitPrice: 0.38 });
+    expect(parseMakerEntry(e!.provenance)).toMatchObject({ targetShares: 6, take: true });
+  });
+
+  it("follows the bankroll: k = 60 at $500 and 120 at $1000", async () => {
+    const mk = (equity: number) => world({ equity, markets: { [NBA_LAL]: { yesBid: 0.50, yesAsk: 0.52 } }, forecasts: [forecast({ ref: NBA_LAL, q: 0.62 })] });
+    const small = enters(await new ProperBetStrategy().tick(ctxFor(mk(500))))[0]!;
+    const big = enters(await new ProperBetStrategy().tick(ctxFor(mk(1000))))[0]!;
+    expect(parseMakerEntry(small.provenance)).toMatchObject({ scale: 60, targetShares: 12 });
+    expect(parseMakerEntry(big.provenance)).toMatchObject({ scale: 120, targetShares: 24 });
+    expect(big.notional).toBe(12.9); // 24 × 0.537472 = 12.8993
+  });
+
+  it("caps one bet at maxBetPct of equity on shares × price", async () => {
+    // gap 0.30 → floor(60 × 0.6) = 36 shares; 3% of $500 = $15 at 0.62 → 24 shares.
+    const w = world({ markets: { [NBA_LAL]: { yesBid: 0.60, yesAsk: 0.62 } }, forecasts: [forecast({ ref: NBA_LAL, q: 0.92 })] });
+    const e = enters(await new ProperBetStrategy().tick(ctxFor(w)))[0]!;
+    expect(parseMakerEntry(e.provenance)!.targetShares).toBe(24);
+    expect(e.notional).toBe(15.28); // 24 × (0.62 + 0.07 × 0.62 × 0.38) = 15.2758
+  });
+
+  it("uses 0.01 lots where Kalshi fractional trading is on", async () => {
+    const w = world({ markets: { [NBA_LAL]: { yesBid: 0.50, yesAsk: 0.52, fractional: true } }, forecasts: [forecast({ ref: NBA_LAL, q: 0.625 })] });
+    const e = enters(await new ProperBetStrategy().tick(ctxFor(w)))[0]!;
+    expect(parseMakerEntry(e.provenance)!.targetShares).toBeCloseTo(12.6, 9);
+    expect(e.provenance!.lotStep).toBe(0.01);
+    const whole = world({ markets: { [NBA_LAL]: { yesBid: 0.50, yesAsk: 0.52 } }, forecasts: [forecast({ ref: NBA_LAL, q: 0.625 })] });
+    expect(parseMakerEntry(enters(await new ProperBetStrategy().tick(ctxFor(whole)))[0]!.provenance)!.targetShares).toBe(12);
+  });
+
+  it("reserves the taker fee, 0.07 × the series multiplier, and 0.07 when the fee read fails; caches per series", async () => {
+    const w = world({
+      markets: { [NBA_LAL]: { yesBid: 0.50, yesAsk: 0.52 }, [GOV]: { yesBid: 0.50, yesAsk: 0.52 } },
+      forecasts: [forecast({ ref: NBA_LAL, q: 0.62 }), forecast({ ref: GOV, q: 0.62, kind: "politics" })],
+      fees: { KXNBAGAME: { feeType: "quadratic_with_maker_fees", feeMultiplier: 0.5 }, KXGOVSHUT: new Error("timeout") },
+    });
+    const s = new ProperBetStrategy();
+    const es = enters(await s.tick(ctxFor(w)));
+    const nba = es.find((e) => e.marketRef === NBA_LAL)!;
+    const gov = es.find((e) => e.marketRef === GOV)!;
+    // 12 × (0.52 + 0.035 × 0.52 × 0.48) = 6.3448 → 6.35
+    expect(nba.notional).toBe(6.35);
+    expect(nba.provenance).toMatchObject({ takerFeeRate: 0.035 });
+    expect(parseMakerEntry(nba.provenance)!.makerFeeRate).toBe(0.035);
+    expect(gov.provenance).toMatchObject({ takerFeeRate: 0.07 });
+    const NBA2 = "KXNBAGAME-26DEC04BOSNYK-BOS";
+    w.markets[NBA2] = { yesBid: 0.50, yesAsk: 0.52 };
+    w.forecasts.push(forecast({ ref: NBA2, q: 0.62, at: NOW }));
+    w.now = NOW + MIN;
+    await s.tick(ctxFor(w));
+    expect(w.feeCalls.filter((x) => x === "KXNBAGAME")).toHaveLength(1);
+    expect(w.feeCalls.filter((x) => x === "KXGOVSHUT")).toHaveLength(1);
+  });
+});
+
+describe("proper-bet qualification at the bid (order.entryAt \"bid\")", () => {
+  const BID = { order: { entryAt: "bid" } };
   it("buys YES at the YES bid when q − bid beats ask − q, sized 2·k·gap with k = 0.12 × equity", async () => {
     const w = world({ markets: { [NBA_LAL]: { yesBid: 0.50, yesAsk: 0.52 } }, forecasts: [forecast({ ref: NBA_LAL, q: 0.60, id: "fc-1" })] });
-    const actions = await new ProperBetStrategy().tick(ctxFor(w));
+    const actions = await new ProperBetStrategy().tick(ctxFor(w, BID));
     const [e] = enters(actions);
     expect(enters(actions)).toHaveLength(1);
     expect(e).toMatchObject({ marketRef: NBA_LAL, side: "YES", limitPrice: 0.5, notional: 6 });
@@ -24,7 +113,7 @@ describe("proper-bet qualification", () => {
     const maker = parseMakerEntry(e!.provenance);
     expect(maker).toEqual({
       floor: 0.05, scale: 60, targetShares: 12, stepEveryMs: 10 * MIN, stepTicks: 1, repriceMinRestMs: 60_000,
-      deadlineAt: NOW + 6 * HOUR - 120_000, makerFeeRate: 0, superviseEveryMs: 20_000,
+      deadlineAt: NOW + 6 * HOUR - 120_000, makerFeeRate: 0, take: false, superviseEveryMs: 20_000,
     });
     // One structured log line per emitted entry.
     expect(w.info.some((l) => l.startsWith(`entry YES ${NBA_LAL}`) && l.includes("fc-1") && l.includes("12 shares"))).toBe(true);
@@ -32,7 +121,7 @@ describe("proper-bet qualification", () => {
 
   it("buys NO at 1 − yesAsk when Q thinks NO is cheap", async () => {
     const w = world({ markets: { [NBA_LAL]: { yesBid: 0.40, yesAsk: 0.42 } }, forecasts: [forecast({ ref: NBA_LAL, q: 0.30 })] });
-    const [e] = enters(await new ProperBetStrategy().tick(ctxFor(w)));
+    const [e] = enters(await new ProperBetStrategy().tick(ctxFor(w, BID)));
     expect(e).toMatchObject({ side: "NO", limitPrice: 0.58 });
     expect(e!.provenance).toMatchObject({ qHeld: 0.7, gapPp: 12 });
     expect(parseMakerEntry(e!.provenance)!.targetShares).toBe(14); // floor(60 × 2 × 0.12)
@@ -41,15 +130,15 @@ describe("proper-bet qualification", () => {
 
   it("measures the gap at the bid: 5pp over the bid qualifies even when the ask is 3pp under Q; 4pp does not", async () => {
     const at5 = world({ markets: { [NBA_LAL]: { yesBid: 0.50, yesAsk: 0.52 } }, forecasts: [forecast({ ref: NBA_LAL, q: 0.55 })] });
-    expect(enters(await new ProperBetStrategy().tick(ctxFor(at5)))).toHaveLength(1);
+    expect(enters(await new ProperBetStrategy().tick(ctxFor(at5, BID)))).toHaveLength(1);
     const at4 = world({ markets: { [NBA_LAL]: { yesBid: 0.50, yesAsk: 0.52 } }, forecasts: [forecast({ ref: NBA_LAL, q: 0.54 })] });
-    expect(enters(await new ProperBetStrategy().tick(ctxFor(at4)))).toHaveLength(0);
+    expect(enters(await new ProperBetStrategy().tick(ctxFor(at4, BID)))).toHaveLength(0);
   });
 
   it("follows the bankroll: k = 60 at $500 and 120 at $1000", async () => {
     const mk = (equity: number) => world({ equity, markets: { [NBA_LAL]: { yesBid: 0.50, yesAsk: 0.52 } }, forecasts: [forecast({ ref: NBA_LAL, q: 0.60 })] });
-    const small = enters(await new ProperBetStrategy().tick(ctxFor(mk(500))))[0]!;
-    const big = enters(await new ProperBetStrategy().tick(ctxFor(mk(1000))))[0]!;
+    const small = enters(await new ProperBetStrategy().tick(ctxFor(mk(500), BID)))[0]!;
+    const big = enters(await new ProperBetStrategy().tick(ctxFor(mk(1000), BID)))[0]!;
     expect(parseMakerEntry(small.provenance)).toMatchObject({ scale: 60, targetShares: 12 });
     expect(parseMakerEntry(big.provenance)).toMatchObject({ scale: 120, targetShares: 24 });
     expect(big.notional).toBe(12);
@@ -58,18 +147,18 @@ describe("proper-bet qualification", () => {
   it("caps one bet at maxBetPct of equity on shares × price", async () => {
     // gap 0.30 → floor(60 × 0.6) = 36 shares; 3% of $500 = $15 at 0.60 → 25 shares.
     const w = world({ markets: { [NBA_LAL]: { yesBid: 0.60, yesAsk: 0.62 } }, forecasts: [forecast({ ref: NBA_LAL, q: 0.90 })] });
-    const e = enters(await new ProperBetStrategy().tick(ctxFor(w)))[0]!;
+    const e = enters(await new ProperBetStrategy().tick(ctxFor(w, BID)))[0]!;
     expect(parseMakerEntry(e.provenance)!.targetShares).toBe(25);
     expect(e.notional).toBe(15);
   });
 
   it("uses 0.01 lots where Kalshi fractional trading is on", async () => {
     const w = world({ markets: { [NBA_LAL]: { yesBid: 0.50, yesAsk: 0.52, fractional: true } }, forecasts: [forecast({ ref: NBA_LAL, q: 0.605 })] });
-    const e = enters(await new ProperBetStrategy().tick(ctxFor(w)))[0]!;
+    const e = enters(await new ProperBetStrategy().tick(ctxFor(w, BID)))[0]!;
     expect(parseMakerEntry(e.provenance)!.targetShares).toBeCloseTo(12.6, 9);
     expect(e.provenance!.lotStep).toBe(0.01);
     const whole = world({ markets: { [NBA_LAL]: { yesBid: 0.50, yesAsk: 0.52 } }, forecasts: [forecast({ ref: NBA_LAL, q: 0.605 })] });
-    expect(parseMakerEntry(enters(await new ProperBetStrategy().tick(ctxFor(whole)))[0]!.provenance)!.targetShares).toBe(12);
+    expect(parseMakerEntry(enters(await new ProperBetStrategy().tick(ctxFor(whole, BID)))[0]!.provenance)!.targetShares).toBe(12);
   });
 
   it("reserves the maker fee on maker-fee series and the conservative rate when the fee read fails; caches per series", async () => {
@@ -79,7 +168,7 @@ describe("proper-bet qualification", () => {
       fees: { KXNBAGAME: { feeType: "quadratic_with_maker_fees", feeMultiplier: 1 }, KXGOVSHUT: new Error("timeout") },
     });
     const s = new ProperBetStrategy();
-    const es = enters(await s.tick(ctxFor(w)));
+    const es = enters(await s.tick(ctxFor(w, BID)));
     const nba = es.find((e) => e.marketRef === NBA_LAL)!;
     const gov = es.find((e) => e.marketRef === GOV)!;
     // 12 × (0.50 + 0.0175 × 0.25) = 6.0525 → 6.06
@@ -92,7 +181,7 @@ describe("proper-bet qualification", () => {
     w.markets[NBA2] = { yesBid: 0.50, yesAsk: 0.52 };
     w.forecasts.push(forecast({ ref: NBA2, q: 0.60, at: NOW }));
     w.now = NOW + MIN;
-    await s.tick(ctxFor(w));
+    await s.tick(ctxFor(w, BID));
     expect(w.feeCalls.filter((x) => x === "KXNBAGAME")).toHaveLength(1);
     expect(w.feeCalls.filter((x) => x === "KXGOVSHUT")).toHaveLength(1);
   });
@@ -192,7 +281,7 @@ describe("proper-bet liquidity gate", () => {
   });
 
   it("rejects a side price outside the band", async () => {
-    const { out, w } = await gated({ yesBid: 0.03, yesAsk: 0.05 }, 0.12);
+    const { out, w } = await gated({ yesBid: 0.02, yesAsk: 0.04 }, 0.12);
     expect(out).toHaveLength(0);
     expect(w.info.some((l) => l.includes('"price-band":1'))).toBe(true);
     // With a 5pp floor the default 0.95 ceiling cannot bind (qSide ≤ 1); a narrower band does.
@@ -219,11 +308,11 @@ describe("proper-bet liquidity gate", () => {
   });
 
   it("rejects a bet larger than 5% of 24 h volume", async () => {
-    // 12 shares > 5% of 200 = 10.
-    const { out, w } = await gated({ volume24h: 200 });
+    // 9 shares at the 0.52 ask > 5% of 160 = 8.
+    const { out, w } = await gated({ volume24h: 160 });
     expect(out).toHaveLength(0);
     expect(w.info.some((l) => l.includes('"participation":1'))).toBe(true);
-    const { out: ok } = await gated({ volume24h: 240 });
+    const { out: ok } = await gated({ volume24h: 180 });
     expect(ok).toHaveLength(1);
   });
 });
@@ -305,7 +394,7 @@ describe("proper-bet commodities", () => {
       parents: [parent({ ref: nat, status: "active", reserved: 5 })],
     });
     const e = enters(await new ProperBetStrategy().tick(ctxFor(w)))[0]!;
-    expect(parseMakerEntry(e.provenance)!.targetShares).toBe(10); // $5 headroom at 0.50
+    expect(parseMakerEntry(e.provenance)!.targetShares).toBe(9); // $5 headroom at the 0.52 ask
     // At the cap nothing is entered.
     const full = world({ ...w, memory: new MemoryMap(), info: [], positions: [position(gold, 390, 0.5)], parents: [parent({ ref: nat, status: "active", reserved: 5 })] });
     expect(enters(await new ProperBetStrategy().tick(ctxFor(full)))).toHaveLength(0);

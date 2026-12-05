@@ -1,9 +1,12 @@
 // strategies/proper-bet/src/liquidity.ts
-// Side choice, the gap at the side's bid, and the liquidity gate. Pure, so every rule is
+// Side choice, the gap at the entry price, and the liquidity gate. Pure, so every rule is
 // tested without a venue.
 //
-//   side = YES when (q − yesBid) ≥ (yesAsk − q), else NO; gap = the larger of the two;
-//   the limit price is the side's best bid: yesBid for YES, 1 − yesAsk for NO.
+//   at the ask (default): side = YES when (q − yesAsk) ≥ (yesBid − q), else NO; the price is
+//   the side's best ask: yesAsk for YES, 1 − yesBid for NO.
+//   at the bid: side = YES when (q − yesBid) ≥ (yesAsk − q), else NO; the price is the side's
+//   best bid: yesBid for YES, 1 − yesAsk for NO.
+//   gap = qSide − price, the larger of the two.
 //
 // Gate (profile = commodities for commodity series, else default): spread ≤ maxSpreadC,
 // sidePriceMin ≤ price ≤ sidePriceMax, ask depth within 2c of the side's best ask ≥
@@ -19,18 +22,22 @@ export interface SidePick {
   side: "YES" | "NO";
   /** Q on the chosen side. */
   qSide: number;
-  /** The side's best bid: the limit price. */
+  /** The side's entry price (best ask or best bid): the limit price. */
   price: number;
   /** qSide − price. */
   gap: number;
 }
 
-/** The side Q thinks is cheap, measured at that side's bid. */
-export function pickSide(qYes: number, yesBid: number, yesAsk: number): SidePick {
-  const yesGap = qYes - yesBid;
-  const noGap = yesAsk - qYes;
-  if (yesGap >= noGap) return { side: "YES", qSide: qYes, price: yesBid, gap: yesGap };
-  return { side: "NO", qSide: 1 - qYes, price: round6(1 - yesAsk), gap: noGap };
+export type EntryAt = "ask" | "bid";
+
+/** The side Q thinks is cheap, measured at that side's ask (the price paid) or its bid. */
+export function pickSide(qYes: number, yesBid: number, yesAsk: number, at: EntryAt = "ask"): SidePick {
+  const yesPrice = at === "ask" ? yesAsk : yesBid;
+  const noPrice = round6(1 - (at === "ask" ? yesBid : yesAsk));
+  const yesGap = qYes - yesPrice;
+  const noGap = 1 - qYes - noPrice;
+  if (yesGap >= noGap) return { side: "YES", qSide: qYes, price: yesPrice, gap: yesGap };
+  return { side: "NO", qSide: 1 - qYes, price: noPrice, gap: noGap };
 }
 
 export function qualifies(gap: number, gapFloorPp: number): boolean {

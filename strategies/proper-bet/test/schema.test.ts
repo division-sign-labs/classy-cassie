@@ -20,7 +20,7 @@ describe("proper-bet config", () => {
       topicCapPct: { commodities: 40 },
       maxBetPct: 3,
       eventCapPct: 6,
-      order: { stepEveryMin: 10, stepTicks: 1, repriceMinRestSec: 60, lifetimeHours: 24, stopBeforeKickoffSec: 120, stopBeforeCloseMin: 60 },
+      order: { entryAt: "ask", stepEveryMin: 10, stepTicks: 1, repriceMinRestSec: 60, lifetimeHours: 24, stopBeforeKickoffSec: 120, stopBeforeCloseMin: 60 },
       forecastPollSec: 60,
       excludeForecasters: ["quotient-ai-sports-member-rescore", "quotient-ai-sports-live", "quotient-tennis-v1-inmatch"],
       excludeRefreshReasons: ["sports_member_rescore", "sports_live"],

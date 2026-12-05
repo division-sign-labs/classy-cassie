@@ -1,7 +1,8 @@
 // strategies/proper-bet/src/index.ts
 // proper-bet (Kalshi): when Q differs from the Kalshi price, buy 2·k·(Q − price) shares on the
-// side Q thinks is cheap, measured at that side's best bid (the limit price). Enter once at
-// the first qualifying forecast and hold to settlement; this strategy never emits exits.
+// side Q thinks is cheap, measured at the entry price: that side's best ask by default
+// (order.entryAt "ask"), its best bid for "bid". Enter once at the first qualifying forecast
+// and hold to settlement; this strategy never emits exits.
 //
 // Each tick:
 //   1. Read new committed forecasts from the graph feed since the cursor
@@ -24,10 +25,12 @@
 //      acknowledges it with that parent's id (memory: qSent); otherwise the next tick resends.
 //   7. Every other candidate is qualified at most once per 5 minutes against one batched
 //      marketStats read, then the side's book: gap, liquidity gate, sizing, caps, and an
-//      `enter` carrying provenance.makerEntry for the executor's maker ladder.
+//      `enter` carrying provenance.makerEntry for the executor: take = true buys at the ask
+//      with one limit order; take = false works the post-only ladder from the bid.
 
 import {
   MakerEntrySchema,
+  KALSHI_TAKER_FEE_RATE,
   PROPER_BET_STRATEGY_ID,
   VENUE_FORBIDDEN_REASON,
   parseMakerEntry,
@@ -45,8 +48,8 @@ import {
 } from "@quotient-forecasting/cassie-core";
 import { MEMORY_KEYS, ProperBetConfigSchema, type LiquidityProfile, type ProperBetConfig } from "./schema.js";
 import { topicOf, type TopicKey } from "./topic.js";
-import { bookGate, pickSide, qualifies, quoteGate, round6 } from "./liquidity.js";
-import { KALSHI_MAKER_FEE_RATE, entryNotional, lotStepFor, makerFeeRateFor, scaleFor, sharesWithinUsd, targetShares } from "./sizing.js";
+import { bookGate, pickSide, qualifies, quoteGate, round6, type EntryAt } from "./liquidity.js";
+import { KALSHI_MAKER_FEE_RATE, entryNotional, lotStepFor, makerFeeRateFor, scaleFor, sharesWithinUsd, takerFeeRateFor, targetShares } from "./sizing.js";
 
 export * from "./schema.js";
 export * from "./topic.js";
@@ -529,7 +532,7 @@ export class ProperBetStrategy implements Strategy {
       if (!s) { skip("no-stats"); continue; }
       if (s.status !== undefined && !OPEN_STATUSES.has(s.status.toLowerCase())) { skip("not-open"); continue; }
       if (s.yesBid === undefined || s.yesAsk === undefined) { skip("no-quote"); continue; }
-      const pick = pickSide(cand.probYes, s.yesBid, s.yesAsk);
+      const pick = pickSide(cand.probYes, s.yesBid, s.yesAsk, cfg.order.entryAt);
       if (!qualifies(pick.gap, cfg.gapFloorPp)) { skip("gap"); continue; }
       const profile = cand.commodity ? cfg.liquidity.commodities : cfg.liquidity.default;
       const gate = quoteGate({ yesBid: s.yesBid, yesAsk: s.yesAsk, price: pick.price, volume24h: s.volume24h }, profile);
@@ -537,7 +540,7 @@ export class ProperBetStrategy implements Strategy {
       screened.push({ ref, cand, stats: s as Screened["stats"], ...pick, profile });
     }
 
-    // The side's book for survivors: fresher bid, depth, tick, lot, participation.
+    // The side's book for survivors: fresher price, depth, tick, lot, participation.
     const equity = ctx.equity;
     const k = scaleFor(cfg.scalePerEquity, equity);
     const qualified: Qualified[] = [];
@@ -552,13 +555,19 @@ export class ProperBetStrategy implements Strategy {
       }
       if (m.acceptingOrders === false) { skip("not-accepting"); continue; }
       const bid = m.book.bids[0]?.price;
-      if (bid === undefined) { skip("no-bid"); continue; }
+      const ask = m.book.asks[0]?.price;
       const tick = m.tickSize > 0 ? m.tickSize : 0.01;
-      const price = round6(Math.floor(bid / tick + EPS) * tick);
+      let price: number;
+      if (cfg.order.entryAt === "ask") {
+        if (ask === undefined) { skip("no-ask"); continue; }
+        price = round6(Math.ceil(ask / tick - EPS) * tick);
+      } else {
+        if (bid === undefined) { skip("no-bid"); continue; }
+        price = round6(Math.floor(bid / tick + EPS) * tick);
+      }
       const gap = sc.qSide - price;
       if (!qualifies(gap, cfg.gapFloorPp)) { skip("gap"); continue; }
-      const ask = m.book.asks[0]?.price;
-      if (ask !== undefined && ask - bid > sc.profile.maxSpreadC / 100 + EPS) { skip("spread"); continue; }
+      if (ask !== undefined && bid !== undefined && ask - bid > sc.profile.maxSpreadC / 100 + EPS) { skip("spread"); continue; }
       if (price + EPS < sc.profile.sidePriceMin || price > sc.profile.sidePriceMax + EPS) { skip("price-band"); continue; }
       const lotStep = lotStepFor(sc.stats.fractionalTrading);
       const raw = targetShares(k, sc.qSide, price, lotStep);
@@ -576,7 +585,7 @@ export class ProperBetStrategy implements Strategy {
     for (const q of qualified) {
       const why = eventBlocked(q.cand, q.ref);
       if (why) { skip(why); continue; }
-      const feeRate = await this.makerFeeRate(ctx, q.cand.series);
+      const feeRate = await this.feeRate(ctx, q.cand.series, cfg.order.entryAt);
       if (!cashRead) {
         cashRead = true;
         cash = await readCash(ctx);
@@ -604,7 +613,7 @@ export class ProperBetStrategy implements Strategy {
         notional: action.notional, k: round2(k), topic: q.cand.topic, deadline: new Date(deadlineAt).toISOString(),
       };
       ctx.log.info(
-        `${cfg.dryRun ? "dry run: would bet" : "entry"} ${q.side} ${q.ref}: q=${q.qSide.toFixed(3)} vs bid ${q.price.toFixed(2)} ` +
+        `${cfg.dryRun ? "dry run: would bet" : "entry"} ${q.side} ${q.ref}: q=${q.qSide.toFixed(3)} vs ${cfg.order.entryAt} ${q.price.toFixed(2)} ` +
           `(yes ${q.stats.yesBid.toFixed(2)}/${q.stats.yesAsk.toFixed(2)}), gap ${(q.gap * 100).toFixed(1)}pp, ${shares} shares @ ${q.price.toFixed(2)}, ` +
           `until ${data.deadline}, forecast ${q.cand.forecastId}`,
         data,
@@ -639,6 +648,7 @@ export class ProperBetStrategy implements Strategy {
       repriceMinRestMs: Math.round(cfg.order.repriceMinRestSec * 1000),
       deadlineAt,
       makerFeeRate: feeRate,
+      take: cfg.order.entryAt === "ask",
       superviseEveryMs: SUPERVISE_EVERY_MS,
     } satisfies MakerEntry);
     if (!parsed.success) return undefined;
@@ -649,7 +659,7 @@ export class ProperBetStrategy implements Strategy {
       side: q.side,
       notional: entryNotional(shares, q.price, feeRate),
       limitPrice: q.price,
-      reason: `proper-bet: q=${q.qSide.toFixed(3)} vs ${q.side} bid ${q.price.toFixed(2)}, gap ${gapPp}pp, ${shares} shares (k=${round2(k)}), ${q.cand.topic}`,
+      reason: `proper-bet: q=${q.qSide.toFixed(3)} vs ${q.side} ${cfg.order.entryAt} ${q.price.toFixed(2)}, gap ${gapPp}pp, ${shares} shares (k=${round2(k)}), ${q.cand.topic}`,
       provenance: {
         qSource: "strategy",
         sleeve: q.cand.topic,
@@ -672,20 +682,26 @@ export class ProperBetStrategy implements Strategy {
     };
   }
 
-  /** 0.0175 × multiplier on maker-fee series, else 0; cached per series. A failed read reserves 0.0175. */
-  private async makerFeeRate(ctx: StrategyContext, series: string): Promise<number> {
-    const hit = this.feeCache.get(series);
+  /**
+   * Fee rate to reserve, cached per series. At the ask: the taker rate, 0.07 × multiplier. At
+   * the bid: 0.0175 × multiplier on maker-fee series, else 0. A failed read reserves the base
+   * rate (0.07 or 0.0175).
+   */
+  private async feeRate(ctx: StrategyContext, series: string, at: EntryAt): Promise<number> {
+    const key = `${at}:${series}`;
+    const hit = this.feeCache.get(key);
     if (hit !== undefined) return hit;
-    if (!ctx.venue.seriesFee) return KALSHI_MAKER_FEE_RATE;
+    const fallback = at === "ask" ? KALSHI_TAKER_FEE_RATE : KALSHI_MAKER_FEE_RATE;
+    if (!ctx.venue.seriesFee) return fallback;
     try {
       const fee = await ctx.venue.seriesFee(series);
-      if (!fee) return KALSHI_MAKER_FEE_RATE;
-      const rate = makerFeeRateFor(fee);
-      this.feeCache.set(series, rate);
+      if (!fee) return fallback;
+      const rate = at === "ask" ? takerFeeRateFor(fee) : makerFeeRateFor(fee);
+      this.feeCache.set(key, rate);
       return rate;
     } catch (err) {
-      ctx.log.warn(`series fee read failed for ${series}; reserving the ${KALSHI_MAKER_FEE_RATE} maker rate: ${(err as Error).message}`);
-      return KALSHI_MAKER_FEE_RATE;
+      ctx.log.warn(`series fee read failed for ${series}; reserving the ${fallback} ${at === "ask" ? "taker" : "maker"} rate: ${(err as Error).message}`);
+      return fallback;
     }
   }
 

@@ -238,15 +238,15 @@ describe("proper-bet commodity minHoursToClose", () => {
     const w = world({ markets: { [WTI]: { yesBid: 0.47, yesAsk: 0.49, ...book } },
       forecasts: [forecast({ ref: WTI, q: 0.50, id: "w1", kind: "commodity", at: NOW - MIN, closesAt: NOW + 3 * HOUR })] });
     const s = new ProperBetStrategy();
-    expect(enters(await s.tick(ctxFor(w)))).toHaveLength(0); // 3pp: no bet
-    w.markets[WTI] = { yesBid: 0.44, yesAsk: 0.46, ...book }; // 6pp now
+    expect(enters(await s.tick(ctxFor(w)))).toHaveLength(0); // 1pp at the ask: no bet
+    w.markets[WTI] = { yesBid: 0.42, yesAsk: 0.44, ...book }; // 6pp at the ask now
     w.now = NOW + 50 * MIN; // close 2 h 10 min away: still inside the rule
     expect(enters(await s.tick(ctxFor(w)))).toHaveLength(1);
     const v = world({ markets: { [WTI]: { yesBid: 0.47, yesAsk: 0.49, ...book } },
       forecasts: [forecast({ ref: WTI, q: 0.50, id: "w1", kind: "commodity", at: NOW - MIN, closesAt: NOW + 3 * HOUR })] });
     const s2 = new ProperBetStrategy();
     expect(enters(await s2.tick(ctxFor(v)))).toHaveLength(0);
-    v.markets[WTI] = { yesBid: 0.44, yesAsk: 0.46, ...book };
+    v.markets[WTI] = { yesBid: 0.42, yesAsk: 0.44, ...book };
     v.now = NOW + 90 * MIN; // close 1.5 h away, under minHoursToClose = 2
     expect(enters(await s2.tick(ctxFor(v)))).toHaveLength(0);
   });
