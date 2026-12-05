@@ -5,7 +5,7 @@
 // position sign mapping, and the request/response mapping via injected fetch.
 
 import { generateKeyPairSync } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   KalshiAdapter,
   VenueUrlsSchema,
@@ -13,6 +13,7 @@ import {
   mapKalshiPosition,
   parseFp,
   priceToDollars,
+  rateLimitWaitMs,
   synthesizeKalshiBook,
   toBookOrder,
   type RuntimeCreds,
@@ -308,5 +309,51 @@ describe("adapter request mapping (injected fetch)", () => {
     const adapter = new KalshiAdapter({ urls: demoUrls, creds }, impl);
     await adapter.balances(acct);
     expect(calls[0].url.origin).toBe("https://demo-api.kalshi.co");
+  });
+});
+
+// GET /portfolio/balance has its own bucket: once per second on Basic/Advanced, no burst
+// (Kalshi changelog 2026-10-15). kalshi-pb's engine, executor and strategy read it in the same
+// second, so every tick's portfolio read failed with 429 and the strategy never ran.
+describe("kalshi balance bucket", () => {
+  it("shares one request across concurrent readers and reuses it inside the interval", async () => {
+    vi.useFakeTimers({ now: 1_000_000, toFake: ["Date", "setTimeout"] });
+    try {
+      const { impl, calls } = fakeFetch([{ body: { balance_dollars: "5.00" } }, { body: { balance_dollars: "7.00" } }]);
+      const adapter = new KalshiAdapter({ urls, creds }, impl);
+      const [a, b, c] = await Promise.all([adapter.balances(acct), adapter.balances(acct), adapter.balances(acct)]);
+      expect(calls).toHaveLength(1);
+      expect([a[0]!.total, b[0]!.total, c[0]!.total]).toEqual([5, 5, 5]);
+      a[0]!.total = 99; // callers get copies
+      vi.setSystemTime(1_000_500);
+      expect((await adapter.balances(acct))[0]!.total).toBe(5);
+      expect(calls).toHaveLength(1);
+      vi.setSystemTime(1_001_200);
+      expect((await adapter.balances(acct))[0]!.total).toBe(7);
+      expect(calls).toHaveLength(2);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("spaces a retry after a failed read at least the interval from the previous request", async () => {
+    vi.useFakeTimers({ now: 2_000_000, toFake: ["Date", "setTimeout"] });
+    try {
+      const { impl, calls } = fakeFetch([{ status: 500, body: {} }, { body: { balance_dollars: "3.00" } }]);
+      const adapter = new KalshiAdapter({ urls, creds }, impl);
+      await expect(adapter.balances(acct)).rejects.toThrow(/500/);
+      const next = adapter.balances(acct);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(calls).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(150);
+      expect((await next)[0]!.total).toBe(3);
+      expect(calls).toHaveLength(2);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("waits for X-RateLimit-Reset on a 429, bounded, and backs off without it", () => {
+    expect(rateLimitWaitMs(new Headers({ "x-ratelimit-reset": "0.84" }), 0)).toBe(840);
+    expect(rateLimitWaitMs(new Headers({ "x-ratelimit-reset": "0.01" }), 0)).toBe(250);
+    expect(rateLimitWaitMs(new Headers({ "x-ratelimit-reset": "30" }), 1)).toBe(5_000);
+    expect(rateLimitWaitMs(new Headers(), 0)).toBe(750);
+    expect(rateLimitWaitMs(new Headers(), 1)).toBe(1_500);
   });
 });

@@ -84,6 +84,16 @@ const MARKET_STATS_CHUNK = 50;
 const SERIES_FEE_RETRY_MS = 60_000;
 /** Non-refresh token balances in one supervision pass share one positions scan. */
 const POSITIONS_MEMO_MS = 2_000;
+/**
+ * Kalshi meters GET /portfolio/balance in its own bucket (changelog 2026-10-15): once per
+ * second on the Basic and Advanced tiers, with no burst. One tick reads the balance from the
+ * engine, the executor and the strategy, so readers share one request and requests are spaced
+ * at least this far apart; a balance is reused for the same span.
+ */
+const BALANCE_MIN_INTERVAL_MS = 1_100;
+/** Bounds on a 429 wait taken from X-RateLimit-Reset (Kalshi sends no Retry-After). */
+const RATE_RESET_MIN_MS = 250;
+const RATE_RESET_MAX_MS = 5_000;
 
 // ---------------------------------------------------------------------------
 // Pure helpers (exported for tests)
@@ -110,6 +120,16 @@ export function countToFp(size: number): string | null {
   const rounded = Math.round(size * 100) / 100;
   if (!(rounded >= 0.01)) return null;
   return rounded.toFixed(2);
+}
+
+/**
+ * Wait before retrying a 429. Kalshi sends X-RateLimit-Reset (seconds until the bucket is full,
+ * to the millisecond) and no Retry-After; without the header, back off 750 ms per attempt.
+ */
+export function rateLimitWaitMs(headers: Headers, attempt: number): number {
+  const reset = Number(headers.get("x-ratelimit-reset") ?? headers.get("retry-after"));
+  if (Number.isFinite(reset) && reset > 0) return Math.min(RATE_RESET_MAX_MS, Math.max(RATE_RESET_MIN_MS, Math.ceil(reset * 1000)));
+  return 750 * (attempt + 1);
 }
 
 /** The exact string Kalshi signs: timestampMs + METHOD + path (with /trade-api/v2, no query). */
@@ -373,6 +393,9 @@ export class KalshiAdapter implements VenueAdapter {
   private readonly seriesFees = new Map<string, { fee?: SeriesFee; retryAt: number }>();
   private readonly seriesFeePending = new Map<string, Promise<SeriesFee | undefined>>();
   private positionsMemo?: { at: number; positions: Position[] };
+  private balanceMemo?: { at: number; balances: Balance[] };
+  private balancePending?: Promise<Balance[]>;
+  private lastBalanceRequestAt = 0;
   private positionsPending?: Promise<Position[]>;
   /** A scan that started before the last invalidation never becomes the shared memo. */
   private positionsInvalidatedAt = 0;
@@ -443,8 +466,7 @@ export class KalshiAdapter implements VenueAdapter {
         body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
       });
       if (res.status === 429 && attempt < MAX_RETRIES_429) {
-        const retryAfter = Number(res.headers.get("retry-after"));
-        await new Promise((r) => setTimeout(r, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 750 * (attempt + 1)));
+        await new Promise((r) => setTimeout(r, rateLimitWaitMs(res.headers, attempt)));
         continue;
       }
       if (!res.ok) {
@@ -533,15 +555,31 @@ export class KalshiAdapter implements VenueAdapter {
   // Read methods
   // -------------------------------------------------------------------------
 
-  /** Cash only: position value is layered on by computePortfolio, so total = available = free cash. */
+  /**
+   * Cash only: position value is layered on by computePortfolio, so total = available = free cash.
+   * Concurrent readers share one request and a balance younger than BALANCE_MIN_INTERVAL_MS is
+   * reused, so the balance bucket's once-per-second limit holds within one process.
+   */
   async balances(_acct: VenueAccount): Promise<Balance[]> {
+    const memo = this.balanceMemo;
+    if (memo && Date.now() - memo.at < BALANCE_MIN_INTERVAL_MS) return memo.balances.map((b) => ({ ...b }));
+    this.balancePending ??= this.readBalance().finally(() => { this.balancePending = undefined; });
+    return (await this.balancePending).map((b) => ({ ...b }));
+  }
+
+  private async readBalance(): Promise<Balance[]> {
+    const wait = this.lastBalanceRequestAt + BALANCE_MIN_INTERVAL_MS - Date.now();
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    this.lastBalanceRequestAt = Date.now();
     const res = await this.request<{ balance?: number; balance_dollars?: string | number }>(
       "GET",
       "/portfolio/balance",
       { auth: true },
     );
     const cash = res.balance_dollars !== undefined ? parseFp(res.balance_dollars) : (res.balance ?? 0) / 100;
-    return [{ asset: "USD", total: cash, available: cash }];
+    const balances: Balance[] = [{ asset: "USD", total: cash, available: cash }];
+    this.balanceMemo = { at: Date.now(), balances };
+    return balances;
   }
 
   async positions(_acct: VenueAccount): Promise<Position[]> {
