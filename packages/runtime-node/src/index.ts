@@ -1,7 +1,7 @@
 // packages/runtime-node/src/index.ts
 // Library surface. The process entry point is main.ts (bin: cassie-runtime).
 
-export { BotService, buildAlerter, buildSignalSource, buildStrategy } from "./service.js";
+export { BotService, buildAlerter, buildSignalSource, buildStrategy, configuredForecastPollMs } from "./service.js";
 export type { BotRuntimeOptions, RuntimeIdentity } from "./service.js";
 export { SqliteStateStore } from "./state.js";
 export type { EquitySampleRow, MetricHourRow, MetricSampleRow, MetricTotalRow } from "./state.js";

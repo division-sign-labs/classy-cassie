@@ -82,9 +82,9 @@ async function main(): Promise<void> {
     deploymentId: process.env.CASSIE_DEPLOYMENT_ID,
     version: VERSION,
     buildId: installedBuildId(),
-    // proper-bet reads forecasts from the Quotient graph instead of the signals API.
+    // proper-bet reads Q forecasts through the Quotient API; with no key it falls back to the graph.
     quotientToken: config.strategy.id === "proper-bet" ? process.env.QUOTIENT_API_TOKEN || undefined : required("QUOTIENT_API_TOKEN"),
-    graph: graphConnectionFromEnv(config.strategy.id),
+    graph: graphConnectionFromEnv(),
     telegramToken: process.env.TELEGRAM_BOT_TOKEN,
     telegramChatId: process.env.TELEGRAM_CHAT_ID,
     webhookUrl: process.env.CASSIE_WEBHOOK_URL,

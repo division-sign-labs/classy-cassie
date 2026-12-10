@@ -83,6 +83,10 @@ import {
   GraphForecastSource,
   type GraphConnection,
 } from "./graph-forecast-feed.js";
+import { ApiForecastSource, DEFAULT_API_FORECAST_POLL_MS } from "./api-forecast-feed.js";
+
+/** proper-bet's forecast feed: the Quotient API, or the graph for a bot with graph credentials and no key. */
+export type ProperBetForecastFeed = ApiForecastSource | GraphForecastSource;
 
 const HEARTBEAT_MS = 5_000;
 const PERP_SUPERVISION_MS = 15_000;
@@ -275,10 +279,13 @@ function configuredStringList(config: BotConfig, key: string, fallback: readonly
   return [...raw] as string[];
 }
 
-/** proper-bet graph poll interval: strategy.config.forecastPollSec, default 60 s. */
-export function configuredGraphPollMs(config: BotConfig): number {
+/**
+ * proper-bet forecast poll interval: strategy.config.forecastPollSec, else 600 s on the
+ * Quotient API (one paid call per read) and 60 s on the graph.
+ */
+export function configuredForecastPollMs(config: BotConfig, feed: "api" | "graph"): number {
   const raw = (config.strategy.config as Record<string, unknown>).forecastPollSec;
-  if (raw === undefined) return DEFAULT_GRAPH_POLL_MS;
+  if (raw === undefined) return feed === "api" ? DEFAULT_API_FORECAST_POLL_MS : DEFAULT_GRAPH_POLL_MS;
   if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
     throw new Error("strategy.config.forecastPollSec must be greater than zero");
   }
@@ -297,7 +304,7 @@ export function buildGraphForecastSource(opts: BotRuntimeOptions, log: Logger = 
     user: graph.user,
     password: graph.password,
     ...(graph.database ? { database: graph.database } : {}),
-    pollMs: configuredGraphPollMs(opts.config),
+    pollMs: configuredForecastPollMs(opts.config, "graph"),
     excludeForecasters: configuredStringList(opts.config, "excludeForecasters", DEFAULT_EXCLUDED_FORECASTERS),
     excludeRefreshReasons: configuredStringList(opts.config, "excludeRefreshReasons", DEFAULT_EXCLUDED_REFRESH_REASONS),
     log,
@@ -306,8 +313,34 @@ export function buildGraphForecastSource(opts: BotRuntimeOptions, log: Logger = 
   return source;
 }
 
+/** The Quotient API forecast feed for proper-bet, polling in the background from construction. */
+export function buildApiForecastSource(opts: BotRuntimeOptions, log: Logger = opts.log ?? consoleLogger(opts.config.id)): ApiForecastSource {
+  if (!opts.quotientToken) throw new Error("proper-bet reads Q forecasts through the Quotient API and needs a Quotient API key");
+  const source = new ApiForecastSource({
+    baseUrl: opts.config.signals.baseUrl,
+    token: opts.quotientToken,
+    pollMs: configuredForecastPollMs(opts.config, "api"),
+    excludeForecasters: configuredStringList(opts.config, "excludeForecasters", DEFAULT_EXCLUDED_FORECASTERS),
+    excludeRefreshReasons: configuredStringList(opts.config, "excludeRefreshReasons", DEFAULT_EXCLUDED_REFRESH_REASONS),
+    log,
+  });
+  source.start();
+  return source;
+}
+
+/**
+ * proper-bet reads Q forecasts through the Quotient API whenever the runtime has a Quotient
+ * key. A runtime with no key and read-only graph credentials reads the graph instead.
+ */
+export function buildProperBetForecastFeed(opts: BotRuntimeOptions, log: Logger = opts.log ?? consoleLogger(opts.config.id)): ProperBetForecastFeed {
+  if (opts.quotientToken) return buildApiForecastSource(opts, log);
+  if (opts.graph?.uri && opts.graph.user && opts.graph.password) return buildGraphForecastSource(opts, log);
+  throw new Error("proper-bet reads Q forecasts through the Quotient API and needs a Quotient API key " +
+    "(QUOTIENT_API_KEY in the environment or nearest .local.env, the Quotient CLI login, or the bot keystore)");
+}
+
 export function buildSignalSource(opts: BotRuntimeOptions, log: Logger = opts.log ?? consoleLogger(opts.config.id)): SignalSource {
-  if (opts.config.strategy.id === "proper-bet") return buildGraphForecastSource(opts, log);
+  if (opts.config.strategy.id === "proper-bet") return buildProperBetForecastFeed(opts, log);
   if (opts.config.strategy.id === "kalshi-commodities") {
     if (!opts.quotientToken) throw new Error("kalshi-commodities requires a Quotient API key");
     const urls = opts.config.venueUrls.kalshi;
@@ -382,8 +415,8 @@ export class BotService {
   private readonly marketMakeState?: MarketMakeStateStore;
   private readonly swing?: SwingController;
   private readonly commodityRecordings?: CommodityRecordingStore;
-  /** proper-bet's Neo4j feed; closed at shutdown. */
-  private readonly graphFeed?: GraphForecastSource;
+  /** proper-bet's forecast feed (Quotient API or graph); closed at shutdown. */
+  private readonly forecastFeed?: ProperBetForecastFeed;
   private readonly state: SqliteStateStore;
   private readonly opts: BotRuntimeOptions;
   private readonly intervalSeconds: number;
@@ -481,7 +514,7 @@ export class BotService {
     } else {
       this.strategy = buildStrategy(opts);
       const signals = buildSignalSource(opts, this.log);
-      if (signals instanceof GraphForecastSource) this.graphFeed = signals;
+      if (signals instanceof ApiForecastSource || signals instanceof GraphForecastSource) this.forecastFeed = signals;
       this.engine = new Engine({
         botId: opts.config.id,
         config: opts.config,
@@ -571,8 +604,8 @@ export class BotService {
           ? `market-make loop started ${this.marketMaker.status().halted ? "halted" : "active"}; ` +
               `${this.config.strategy.config.two_sided ? "quote checks" : "reconciliation"} every ${compactNumber(this.intervalSeconds)}s`
           : `loop started; position checks every ${compactNumber(this.intervalSeconds)}s; ` +
-              (this.graphFeed
-                ? `graph forecasts every ${compactNumber(configuredGraphPollMs(this.config) / 1000)}s`
+              (this.forecastFeed
+                ? `${this.forecastFeed instanceof ApiForecastSource ? "Quotient API" : "graph"} forecasts every ${compactNumber(this.forecastFeedPollMs()! / 1000)}s`
                 : `signals every ${compactNumber(configuredSignalPollIntervalMin(this.config))}m`),
       );
     } catch (error) {
@@ -820,7 +853,7 @@ export class BotService {
         primaryFailure = error;
         throw error;
       } finally {
-        await this.graphFeed?.close().catch((error: unknown) => this.log.warn(`graph feed close failed: ${(error as Error).message}`));
+        await this.forecastFeed?.close().catch((error: unknown) => this.log.warn(`forecast feed close failed: ${(error as Error).message}`));
         await this.flushAlerts();
         const closeStores = () => {
         const closeFailures: unknown[] = [];
@@ -1019,8 +1052,15 @@ export class BotService {
 
   // --- dashboard reads -------------------------------------------------------
 
+  /** proper-bet's forecast poll interval in ms; undefined for other strategies. */
+  private forecastFeedPollMs(): number | undefined {
+    if (!this.forecastFeed) return undefined;
+    return configuredForecastPollMs(this.config, this.forecastFeed instanceof ApiForecastSource ? "api" : "graph");
+  }
+
   signalCheckMinutes(): number | undefined {
-    if (this.graphFeed) return configuredGraphPollMs(this.config) / 60_000;
+    const feedPollMs = this.forecastFeedPollMs();
+    if (feedPollMs !== undefined) return feedPollMs / 60_000;
     return this.engine ? configuredSignalPollIntervalMin(this.config) : undefined;
   }
 
@@ -1055,9 +1095,16 @@ export class BotService {
     if (this.config.strategy.id === "market-make" && this.config.strategy.config.two_sided && !MarketMakeConfigSchema.parse(this.config.strategy.config).two_sided?.adaptive) {
       return Promise.resolve({ ok: true, required: false, count: 0, source: "polymarket-books" });
     }
-    if (this.graphFeed) {
-      // proper-bet reads the graph, not the signals API: prove one bounded read works.
-      return this.graphFeed.check().then(
+    if (this.forecastFeed instanceof ApiForecastSource) {
+      // proper-bet reads every Q forecast from /latest, not the signals feed: prove one read works.
+      return this.forecastFeed.check().then(
+        (result) => ({ ...result, required: true, source: "quotient-latest" }),
+        (error: unknown) => { throw new Error(`Quotient API forecast check failed: ${(error as Error).message}`); },
+      );
+    }
+    if (this.forecastFeed) {
+      // A graph-fed proper-bet bot: prove one bounded read works.
+      return this.forecastFeed.check().then(
         (result) => ({ ...result, required: true, source: "neo4j-graph" }),
         (error: unknown) => { throw new Error(`Quotient graph check failed: ${(error as Error).message}`); },
       );

@@ -625,8 +625,8 @@ dropped. Shutdown waits up to 3 seconds for the queue to drain.
 
 ## 7. Wiring Quotient signals
 
-`proper-bet` (§15) needs no Quotient key: it reads Q from the Quotient graph with
-`NEO4J_*` credentials instead.
+`proper-bet` (§15) uses the same Quotient key, resolved the same way, but reads every Q
+forecast from `GET /api/v1/latest` instead of the published-signals feed.
 
 Live signals come from the Quotient gateway
 (`https://quotient-api-gateway.onrender.com/api/v1/signals`, authenticated with an
@@ -1165,13 +1165,22 @@ only when a seller comes down to it.
 Partial fills are kept and a market with any fill is done. A market whose order ended with
 zero fills (deadline, restart, `cassie pause`, outage) can qualify again later.
 
-**Forecast feed.** A background poller reads committed Kalshi forecasts from the Quotient
-graph every 60 s; no Quotient API key is involved. Put a read-only graph user in the
-nearest `.local.env` as `NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD` and `NEO4J_DATABASE`.
-`cassie run` and `cassie deploy` read them from there; deploy writes them to
-`/etc/cassie/<botId>.env` over SSH stdin. They never go in the bot JSON, user-data or a
-command line. The deploy preflight counts the last 24 h of Kalshi forecasts and stops the
-deploy when the graph read fails.
+**Forecast feed.** A background poller reads every committed Q forecast from the Quotient
+API (`GET /api/v1/latest`, the last 6 h) every 10 minutes and keeps the Kalshi ones. It needs
+the operator's Quotient key, resolved as in §7: `QUOTIENT_API_KEY` in the environment or the
+nearest `.local.env`, the Quotient CLI login, or `cassie signals-key <botId>`. Each read is one
+paid call, $0.02 at API 21.2.0, so the default costs about $2.88 a day; `forecastPollSec`
+changes the interval and the cost with it.
+Non-sports and commodity markets need API 21.2.0, which adds each market's category, event
+tags and close time. Against an older API the bot logs that once and trades sports only.
+The deploy preflight makes one read (counted in the cost) and stops the deploy when it fails.
+
+A bot with no Quotient key reads the same forecasts from the Quotient graph instead, every
+60 s, with a read-only graph user in the nearest `.local.env` as `NEO4J_URI`, `NEO4J_USER`,
+`NEO4J_PASSWORD` and `NEO4J_DATABASE`. That needs graph access, so it is for Quotient's own
+bots. Either credential reaches the droplet over SSH stdin in `/etc/cassie/<botId>.env`,
+never in the bot JSON, user-data or a command line. When both resolve, the key wins and the
+graph credentials are not sent.
 
 **Configure and deploy.** `cassie strategy` does not edit proper-bet; edit the bot JSON:
 
@@ -1186,7 +1195,8 @@ object (the default 0 is the primary). Every balance, position, order and fill c
 Kalshi keeps a subaccount's cash per exchange index, and an order draws on its market's index,
 so fund the index that holds most of the cash.
 
-Deploy to a US region with `cassie deploy <botId> --from-workspace`. Deploy resumes the bot
+Deploy to a US region with `cassie deploy <botId>` (add `--from-workspace` in a cassie
+checkout). Deploy resumes the bot
 as soon as the preflights pass, so the first deploy runs with `"dryRun": true`: the bot
 logs each would-be bet (market, side, shares, limit, deadline) and places nothing. The
 operator reads those lines in `cassie logs <botId>`, then sets `"dryRun": false` and

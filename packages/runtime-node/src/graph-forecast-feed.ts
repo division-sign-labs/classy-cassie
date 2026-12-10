@@ -1,5 +1,6 @@
 // packages/runtime-node/src/graph-forecast-feed.ts
-// Kalshi forecast feed for proper-bet, read straight from the Quotient Neo4j graph.
+// Kalshi forecast feed for proper-bet, read straight from the Quotient Neo4j graph. A runtime
+// with a Quotient API key reads the same rows through the API instead (api-forecast-feed.ts).
 //
 // A background loop polls committed Kalshi forecasts since a cursor and keeps the last 30 h
 // in memory, keyed by forecast id. The engine tick reads that cache through allForecasts()
@@ -102,17 +103,12 @@ export interface GraphConnection {
 export type GraphDriverFactory = (connection: GraphConnection) => GraphDriverLike;
 
 /**
- * Graph credentials from NEO4J_URI/NEO4J_USER/NEO4J_PASSWORD (NEO4J_DATABASE optional).
- * proper-bet requires them; other strategies get them only when all three are present.
+ * Graph credentials from NEO4J_URI/NEO4J_USER/NEO4J_PASSWORD (NEO4J_DATABASE optional), only
+ * when all three are present. proper-bet reads the graph only when the runtime has them and
+ * no Quotient API key; buildProperBetForecastFeed names what is missing.
  */
-export function graphConnectionFromEnv(strategyId: string, env: NodeJS.ProcessEnv = process.env): GraphConnection | undefined {
-  const missing = ["NEO4J_URI", "NEO4J_USER", "NEO4J_PASSWORD"].filter((name) => !env[name]);
-  if (missing.length > 0) {
-    if (strategyId === "proper-bet") {
-      throw new Error(`proper-bet reads forecasts from the Quotient graph; missing environment variable ${missing.join(", ")}`);
-    }
-    return undefined;
-  }
+export function graphConnectionFromEnv(env: NodeJS.ProcessEnv = process.env): GraphConnection | undefined {
+  if (["NEO4J_URI", "NEO4J_USER", "NEO4J_PASSWORD"].some((name) => !env[name])) return undefined;
   return {
     uri: env.NEO4J_URI!,
     user: env.NEO4J_USER!,

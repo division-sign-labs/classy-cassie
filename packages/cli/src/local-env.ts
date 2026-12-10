@@ -77,7 +77,7 @@ export function resolveLocalValue(names: readonly string[], startDir = process.c
   return localEnvValue(names, startDir) ?? environmentValue(names);
 }
 
-/** Read-only Quotient graph credentials for proper-bet. */
+/** Read-only Quotient graph credentials: proper-bet's fallback when no Quotient API key resolves. */
 export interface GraphCredentials {
   uri: string;
   user: string;
@@ -102,8 +102,9 @@ export function resolveGraphCredentials(startDir = process.cwd()): GraphCredenti
   const missing = GRAPH_CREDENTIAL_NAMES.filter((name) => !found.has(name));
   if (missing.length > 0) {
     throw new Error(
-      `proper-bet reads Kalshi forecasts from the Quotient graph and needs ${missing.join(", ")} ` +
-        "in the nearest .local.env or the environment (NEO4J_URI, NEO4J_USER, NEO4J_PASSWORD; NEO4J_DATABASE optional).",
+      "proper-bet reads Q forecasts through the Quotient API and needs a Quotient API key: set QUOTIENT_API_KEY in the " +
+        "environment or nearest .local.env, log in with the quotient CLI, or run `cassie signals-key <bot>`. " +
+        `With no key it reads the Quotient graph, which needs ${missing.join(", ")} in the nearest .local.env or the environment.`,
     );
   }
   const database = found.get("NEO4J_DATABASE")?.value;

@@ -404,14 +404,13 @@ describe("GraphForecastSource", () => {
 describe("graphConnectionFromEnv", () => {
   const env = { NEO4J_URI: "neo4j+s://graph.example", NEO4J_USER: "reader", NEO4J_PASSWORD: "secret" };
 
-  it("requires all three variables for proper-bet and names the missing ones", () => {
-    expect(graphConnectionFromEnv("proper-bet", env)).toEqual({ uri: "neo4j+s://graph.example", user: "reader", password: "secret" });
-    expect(graphConnectionFromEnv("proper-bet", { ...env, NEO4J_DATABASE: "neo4j" })).toMatchObject({ database: "neo4j" });
-    expect(() => graphConnectionFromEnv("proper-bet", { NEO4J_USER: "reader" })).toThrow(/missing environment variable NEO4J_URI, NEO4J_PASSWORD/);
+  it("reads all three variables and the optional database", () => {
+    expect(graphConnectionFromEnv(env)).toEqual({ uri: "neo4j+s://graph.example", user: "reader", password: "secret" });
+    expect(graphConnectionFromEnv({ ...env, NEO4J_DATABASE: "neo4j" })).toMatchObject({ database: "neo4j" });
   });
 
-  it("is optional for every other strategy", () => {
-    expect(graphConnectionFromEnv("signals", {})).toBeUndefined();
-    expect(graphConnectionFromEnv("signals", env)).toMatchObject({ uri: "neo4j+s://graph.example" });
+  it("is undefined unless all three are set; proper-bet then needs a Quotient API key", () => {
+    expect(graphConnectionFromEnv({})).toBeUndefined();
+    expect(graphConnectionFromEnv({ NEO4J_USER: "reader" })).toBeUndefined();
   });
 });

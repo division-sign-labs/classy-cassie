@@ -9,6 +9,7 @@ import pc from "picocolors";
 import { MarketMakeConfigSchema } from "@quotient-forecasting/strategy-market-make";
 import { QuotientSwingConfigSchema } from "@quotient-forecasting/strategy-quotient-swing";
 import { type BotConfig } from "@quotient-forecasting/cassie-core";
+import { configuredForecastPollMs } from "@quotient-forecasting/cassie-runtime-node";
 import { adapterFor, buildRuntimeCreds, confirm, requireAccount } from "../context.js";
 import { describeTelegramSettings, resolveTelegramSettings } from "../telegram-settings.js";
 import { describeWebhookSettings, resolveWebhookSettings } from "../webhook-settings.js";
@@ -103,7 +104,10 @@ function isPredictionDeployment(cfg: BotConfig): boolean {
   return (cfg.venue === "polymarket" && ["signals", "flip-flat", "underdog-ladder"].includes(cfg.strategy.id)) || (cfg.venue === "kalshi" && ["kalshi-commodities", "underdog-ladder", "proper-bet"].includes(cfg.strategy.id));
 }
 
-/** proper-bet reads the Quotient graph; every other strategy except the plain two-sided maker reads the signals API. */
+/**
+ * Every strategy except the plain two-sided maker needs a Quotient key. proper-bet uses one
+ * when it resolves and otherwise falls back to the graph credentials (deployGraphCredentials).
+ */
 export function requiresQuotientKey(cfg: BotConfig): boolean {
   if (cfg.strategy.id === "proper-bet") return false;
   const twoSidedMaker = cfg.strategy.id === "market-make" && Boolean(cfg.strategy.config.two_sided) &&
@@ -111,7 +115,10 @@ export function requiresQuotientKey(cfg: BotConfig): boolean {
   return !twoSidedMaker;
 }
 
-/** Graph credentials for proper-bet, from the nearest .local.env then the environment. Undefined for other strategies. */
+/**
+ * Graph credentials for a proper-bet bot with no Quotient key, from the nearest .local.env
+ * then the environment. Undefined for other strategies. Throws when none resolve.
+ */
 export function deployGraphCredentials(cfg: BotConfig, startDir = process.cwd()): GraphCredentials | undefined {
   if (cfg.strategy.id !== "proper-bet") return undefined;
   try {
@@ -633,13 +640,12 @@ export async function runDeploy(botId: string, opts: DeployOpts = {}): Promise<v
     throw new Error(`size "${size}" is not offered in ${region}. Available: ${chosen.sizes.slice(0, 12).join(", ")}`);
   }
 
-  // proper-bet's graph credentials are checked before the keystore unlock. Never print a value.
-  const graph = deployGraphCredentials(cfg);
-  if (graph) console.log(pc.dim(`graph credential: ${graph.origins.join(", ")}`));
   const creds = await buildRuntimeCreds(cfg);
   const polymarketGaslessAuth = await resolvePolymarketGaslessAuth(cfg);
   const needsQuotientKey = requiresQuotientKey(cfg);
-  const resolvedQuotient = needsQuotientKey ? await resolveQuotientToken(botId) : undefined;
+  const properBet = cfg.strategy.id === "proper-bet";
+  // proper-bet reads Q forecasts through the Quotient API whenever a key resolves.
+  const resolvedQuotient = needsQuotientKey || properBet ? await resolveQuotientToken(botId) : undefined;
   if (needsQuotientKey && !resolvedQuotient) {
     throw new Error(
       "no Quotient signals key found — set QUOTIENT_API_TOKEN/QUOTIENT_API_KEY in the environment or nearest .local.env, " +
@@ -649,7 +655,10 @@ export async function runDeploy(botId: string, opts: DeployOpts = {}): Promise<v
   }
   const quotientToken = resolvedQuotient?.token ?? null;
   // Name the winning source. Never print any part of the key itself.
-  if (resolvedQuotient) console.log(pc.dim(`signals credential: ${resolvedQuotient.origin}`));
+  if (resolvedQuotient) console.log(pc.dim(`${properBet ? "Quotient" : "signals"} credential: ${resolvedQuotient.origin}`));
+  // A proper-bet bot with no key reads the graph instead. Never print a graph value.
+  const graph = resolvedQuotient ? undefined : deployGraphCredentials(cfg);
+  if (graph) console.log(pc.dim(`graph credential: ${graph.origins.join(", ")}`));
   // The agent strategy cannot run without its LLM credential; verify locally
   // before any droplet work so a bad key fails in seconds, not mid-deploy.
   let surplusApiKey: string | null = null;
@@ -939,7 +948,9 @@ export async function runDeploy(botId: string, opts: DeployOpts = {}): Promise<v
     ? "Quotient credential not required."
     : signals.source === "neo4j-graph"
       ? `Quotient graph verified: ${signals.count ?? 0} Kalshi forecasts in the last 24h.`
-      : `Quotient verified: ${signals.count ?? 0} published rows.`);
+      : signals.source === "quotient-latest"
+        ? `Quotient API verified: ${signals.count ?? 0} Kalshi forecasts in the last 6h.`
+        : `Quotient verified: ${signals.count ?? 0} published rows.`);
 
   if (deployedCfg.strategy.id === "agent") {
     const agent = controlCall(target, botId, "GET", "/agent/check") as {
@@ -987,8 +998,8 @@ export async function runDeploy(botId: string, opts: DeployOpts = {}): Promise<v
     );
     console.log(`Position checks: ${positionCheckSeconds}s`);
     if (deployedCfg.strategy.id === "proper-bet") {
-      const pollSec = Number((deployedCfg.strategy.config as Record<string, unknown>).forecastPollSec ?? 60);
-      console.log(`Forecast refresh: ${Number(pollSec.toFixed(4))}s`);
+      const pollSec = configuredForecastPollMs(deployedCfg, graph ? "graph" : "api") / 1000;
+      console.log(`Forecast refresh: ${Number(pollSec.toFixed(4))}s from the ${graph ? "Quotient graph" : "Quotient API"}`);
     } else {
       console.log(`Signal refresh: ${signalCheckMinutes}m`);
     }

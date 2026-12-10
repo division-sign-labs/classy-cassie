@@ -1,5 +1,5 @@
 // packages/cli/test/deploy-proper-bet.test.ts
-// proper-bet deploys on the Quotient graph credentials instead of a Quotient signals key.
+// proper-bet deploys on a Quotient key when one resolves, else on the Quotient graph credentials.
 
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

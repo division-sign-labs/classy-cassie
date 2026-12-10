@@ -101,8 +101,11 @@ export const ProperBetConfigSchema = z.object({
   /** Cap on one Kalshi event's exposure, percent of equity. The executor reads this key too. */
   eventCapPct: Pct.default(6),
   order: OrderSchema.prefault({}),
-  /** How often the graph feed is polled (read by the runtime's forecast feed). */
-  forecastPollSec: z.number().positive().default(60),
+  /**
+   * How often the runtime's forecast feed reads. Unset: 600 s on the Quotient API (one paid
+   * /latest call per read), 60 s on the graph. Read by the runtime, not the strategy.
+   */
+  forecastPollSec: z.number().positive().optional(),
   /** Forecasts off Q's record: member rescores and the in-game lanes. */
   excludeForecasters: z.array(z.string()).default(["quotient-ai-sports-member-rescore", "quotient-ai-sports-live", "quotient-tennis-v1-inmatch"]),
   excludeRefreshReasons: z.array(z.string()).default(["sports_member_rescore", "sports_live"]),

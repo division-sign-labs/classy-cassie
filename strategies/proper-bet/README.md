@@ -17,9 +17,11 @@ topic cap.
 
 ## Each tick
 
-1. Read new committed Kalshi forecasts from the graph feed (`signals.allForecasts`) since the
-   cursor in strategy memory (24 h read-back on first boot). Drop off-record forecasters and
-   refresh reasons, and closed markets.
+1. Read new committed Kalshi forecasts from the runtime's forecast feed
+   (`signals.allForecasts`) since the cursor in strategy memory. The feed is the Quotient API
+   (`GET /api/v1/latest`, 6 h read-back) when the bot has a Quotient key, else the Quotient
+   graph (24 h read-back). Drop off-record forecasters and refresh reasons, and closed
+   markets.
 2. Keep the configured topics and series.
 3. Keep markets inside the window and before their cutoff: `kickoff − stopBeforeKickoffSec`
    (sports) or `close − stopBeforeCloseMin` (others). Commodities also need
@@ -84,7 +86,7 @@ restart, pause, outage) lets the market qualify again on a later evaluation.
 | `maxBetPct` | one bet's `shares × price`, % of equity | 3 |
 | `eventCapPct` | one Kalshi event's exposure, % of equity; the executor reads it too | 6 |
 | `order` | `entryAt` (`ask` or `bid`), `stepEveryMin`, `stepTicks`, `repriceMinRestSec` (the last three for `bid` only), `lifetimeHours`, `stopBeforeKickoffSec`, `stopBeforeCloseMin` | ask, 10, 1, 60, 24, 120, 60 |
-| `forecastPollSec` | graph feed poll interval | 60 |
+| `forecastPollSec` | forecast feed read interval, seconds | 600 on the Quotient API ($0.02 a read), 60 on the graph |
 | `excludeForecasters` | forecasters off Q's record | quotient-ai-sports-member-rescore, quotient-ai-sports-live, quotient-tennis-v1-inmatch |
 | `excludeRefreshReasons` | refresh reasons off Q's record | sports_member_rescore, sports_live |
 | `dryRun` | log each would-be bet; emit nothing | false |

@@ -5,8 +5,9 @@
 // and hold to settlement; this strategy never emits exits.
 //
 // Each tick:
-//   1. Read new committed forecasts from the graph feed since the cursor
-//      (ctx.signals.allForecasts); drop off-record forecasters/reasons and closed markets.
+//   1. Read new committed forecasts from the runtime's forecast feed since the cursor
+//      (ctx.signals.allForecasts: the Quotient API, or the graph for a bot with no key);
+//      drop off-record forecasters/reasons and closed markets.
 //   2. Keep configured /accuracy topics; sports must be in sportsSeries, commodities in
 //      commoditySeries.
 //   3. Keep markets that start within maxDaysToStart (sports kickoff, else close) and are
@@ -172,7 +173,7 @@ export class ProperBetStrategy implements Strategy {
     if (ctx.venueId !== "kalshi") throw new Error(`proper-bet runs on Kalshi; bot venue is "${ctx.venueId}"`);
     const read = ctx.signals.allForecasts?.bind(ctx.signals);
     if (!read) {
-      this.warnOnce(ctx, "no-feed", "proper-bet needs the graph forecast feed (signals.allForecasts); no entries until it is configured");
+      this.warnOnce(ctx, "no-feed", "proper-bet needs a forecast feed (signals.allForecasts): a Quotient API key, or graph credentials; no entries until one is configured");
       return [];
     }
     const now = ctx.now();
