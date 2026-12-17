@@ -188,6 +188,40 @@ describe("proper-bet qualification at the bid (order.entryAt \"bid\")", () => {
 });
 
 describe("proper-bet universe", () => {
+  it("applies a narrower sports list to saved and new forecasts without selling positions", async () => {
+    const college = "KXNCAAMBGAME-26DEC04AAABBB-AAA";
+    const quote = { yesBid: 0.50, yesAsk: 0.52 };
+    const w = world({
+      markets: { [NBA_LAL]: quote, [NBA_DEN]: quote, [college]: quote, [GOV]: quote },
+      forecasts: [forecast({ ref: NBA_LAL, q: 0.53 })],
+    });
+    await new ProperBetStrategy().tick(ctxFor(w));
+    expect(w.memory.store.get(MEMORY_KEYS.candidates)).toHaveProperty(NBA_LAL);
+    w.now += 10 * MIN;
+    w.markets[NBA_LAL] = { yesBid: 0.40, yesAsk: 0.42 };
+    w.forecasts = [
+      forecast({ ref: NBA_DEN, q: 0.65, series: "KXNCAAMBGAME", at: w.now }),
+      forecast({ ref: college, q: 0.65, league: "cbb", at: w.now }),
+      forecast({ ref: GOV, q: 0.65, kind: "politics", at: w.now }),
+    ];
+    w.positions = [position("KXNBAGAME-26DEC04BOSNYK-BOS", 3, 0.45)];
+    const actions = await new ProperBetStrategy().tick(ctxFor(w, { sportsSeries: ["KXNCAAMBGAME"] }));
+    expect(actions).toHaveLength(2);
+    expect(enters(actions).map(a => a.marketRef).sort()).toEqual([college, GOV].sort());
+    expect(w.memory.store.get(MEMORY_KEYS.candidates)).not.toHaveProperty(NBA_LAL);
+    expect(w.memory.store.get(MEMORY_KEYS.candidates)).not.toHaveProperty(NBA_DEN);
+  });
+
+  it("cancels only working buys in a disabled league even without a cached forecast", async () => {
+    const w = world({ parents: [
+      parent({ ref: NBA_LAL, provenance: { sleeve: "sports" } }),
+      parent({ ref: NBA_DEN, side: "SELL", provenance: { sleeve: "sports" } }),
+      parent({ ref: "KXNCAAMBGAME-26DEC04AAABBB-AAA", provenance: { sleeve: "sports" } }),
+    ] });
+    const actions = await new ProperBetStrategy().tick(ctxFor(w, { sportsSeries: ["KXNCAAMBGAME"] }));
+    expect(actions).toEqual([expect.objectContaining({ kind: "cancel", marketRef: NBA_LAL })]);
+  });
+
   it("keeps markets that start within 5 days and before their cutoff", async () => {
     const refs = {
       in4d: "KXNBAGAME-26DEC08AAABBB-AAA", in6d: "KXNBAGAME-26DEC10CCCDDD-CCC", in90s: "KXNBAGAME-26DEC04EEEFFF-EEE",

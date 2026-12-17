@@ -84,7 +84,7 @@ restart, pause, outage) lets the market qualify again on a later evaluation.
 | `scalePerEquity` | `k = scalePerEquity × equity` | 0.12 |
 | `maxDaysToStart` | window to kickoff (sports) or close | 5 |
 | `topics` | /accuracy topic keys to trade (sports, politics, elections, mentions, geopolitics, economy, tech-business, commodities, crypto, equities, culture, other) | sports, geopolitics, elections, tech-business, politics, commodities |
-| `sportsSeries` | Kalshi sports series | KXWTAMATCH, KXNCAAMBGAME, KXNFLGAME, KXNBAGAME, KXNHLGAME |
+| `sportsSeries` | Allowed Kalshi ticker prefixes. Use `["KXNCAAMBGAME"]` for men's college basketball only. Removing a series drops cached candidates and cancels working entries. Filled positions stay open. | KXWTAMATCH, KXNCAAMBGAME, KXNFLGAME, KXNBAGAME, KXNHLGAME |
 | `commoditySeries` | Kalshi commodity series | KXCOPPERD, KXCOPPERW, KXCOPPERMON, KXWTI, KXWTIW, KXNATGASD, KXNATGASW, KXNATGASMON, KXGOLDD, KXGOLDW |
 | `liquidity.default` | `maxSpreadC`, `sidePriceMin`, `sidePriceMax`, `minOppositeDepth2cUsd`, `minVolume24h` (contracts), `maxParticipationPct` | 5, 0.05, 0.95, 25, 100, 5 |
 | `liquidity.commodities` | the same keys plus `maxRungsPerEvent`, `minHoursToClose` | 3, 0.15, 0.85, 100, 1000, 2, 2, 2 |

@@ -292,7 +292,17 @@ export class ProperBetStrategy implements Strategy {
 
   private prune(ctx: StrategyContext, cfg: ProperBetConfig, mem: Memory, now: number): void {
     for (const [id, at] of Object.entries(mem.seen)) if (now - at > SEEN_TTL_MS) delete mem.seen[id];
+    // Cached forecasts survive a deployment. Apply the current sports list even
+    // when the feed has stopped sending the removed league entirely.
+    const sports = upperSet(cfg.sportsSeries);
+    const allowedSport = (ref: string) => cfg.topics.includes("sports") && sports.has(tickerSeries(ref));
     for (const [ref, c] of Object.entries(mem.candidates)) {
+      if (c.topic === "sports" && !allowedSport(ref)) {
+        delete mem.candidates[ref];
+        delete mem.lastEvaluatedAt[ref];
+        this.recordStop(ctx, mem, ref, { at: now, reason: "sports series disabled", forecastId: c.forecastId });
+        continue;
+      }
       if (outsideWindow(c, cfg, now) && !hasActiveParent(ctx, ref)) {
         // Kept only to carry newer Q to a working entry; it cannot be entered afresh.
         delete mem.candidates[ref];
@@ -311,6 +321,11 @@ export class ProperBetStrategy implements Strategy {
       if ((d.cutoffAt !== undefined && now - d.cutoffAt > DONE_TTL_AFTER_CUTOFF_MS) || now - d.at > DONE_TTL_MS) delete mem.done[ref];
     }
     const parents = parentsOf(ctx);
+    for (const p of parents) {
+      if (p.side === "BUY" && p.status === "active" && p.provenance?.sleeve === "sports" && !allowedSport(p.marketRef)) {
+        mem.stops[p.marketRef] ??= { at: now, reason: "sports series disabled" };
+      }
+    }
     for (const [ref, p] of Object.entries(mem.pending)) {
       // Once the executor snapshot shows the parent, the parent governs the market.
       const visible = parents.some((x) => x.marketRef === ref && x.side === "BUY" && x.admittedAt >= p.placedAt - MINUTE);
@@ -820,7 +835,8 @@ export function classifyForecast(f: GraphForecast, cfg: ProperBetConfig, now: nu
   const seriesTicker = f.seriesTicker?.trim().toUpperCase();
   const prefix = tickerSeries(f.marketRef);
   const inSeries = (set: Set<string>) => (seriesTicker !== undefined && set.has(seriesTicker)) || set.has(prefix);
-  if (topic === "sports" && !inSeries(filters.sports)) return "sports-series";
+  // The venue ticker identifies the actual series to be traded.
+  if (topic === "sports" && !filters.sports.has(prefix)) return "sports-series";
   const commodity = inSeries(filters.commodities);
   if (topic === "commodities" && !commodity) return "commodity-series";
   let start: number;
