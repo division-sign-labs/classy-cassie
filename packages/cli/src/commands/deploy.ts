@@ -300,6 +300,18 @@ export function assertRegionForVenue(venue: BotConfig["venue"], region: string):
   }
 }
 
+/** A running droplet can keep its size after the region stops selling it. */
+export function checkDropletReuse(
+  existing: Pick<Droplet, "region" | "size_slug"> | null,
+  region: string, size: string, offered: readonly string[],
+): boolean {
+  if (existing?.region.slug === region && existing.size_slug === size) return true;
+  if (!offered.includes(size)) {
+    throw new Error(`size "${size}" is not offered in ${region}. Available: ${offered.slice(0, 12).join(", ")}`);
+  }
+  return false;
+}
+
 /** Dot-progress for the two waits that take minutes: provisioning, then first boot. */
 async function waitFor<T>(
   label: string,
@@ -638,9 +650,8 @@ export async function runDeploy(botId: string, opts: DeployOpts = {}): Promise<v
       `region "${region}" is not available on this account. Available: ${regions.map((r) => r.slug).join(", ")}`,
     );
   }
-  if (!chosen.sizes.includes(size)) {
-    throw new Error(`size "${size}" is not offered in ${region}. Available: ${chosen.sizes.slice(0, 12).join(", ")}`);
-  }
+  const existing = cfg.deployment ? await client.droplet(cfg.deployment.dropletId).catch(() => null) : null;
+  const reuse = checkDropletReuse(existing, region, size, chosen.sizes);
 
   const creds = await buildRuntimeCreds(cfg);
   const polymarketGaslessAuth = await resolvePolymarketGaslessAuth(cfg);
@@ -696,8 +707,6 @@ export async function runDeploy(botId: string, opts: DeployOpts = {}): Promise<v
   const serveDashboard = dashboardOn(cfg);
 
   const name = dropletName(botId);
-  const existing = cfg.deployment ? await client.droplet(cfg.deployment.dropletId).catch(() => null) : null;
-  const reuse = existing !== null && existing.region.slug === region && existing.size_slug === size;
   const namedExisting = reuse ? null : await client.dropletByName(name);
 
   console.log("");

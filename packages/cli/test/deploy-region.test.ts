@@ -3,7 +3,20 @@
 // droplet region for a kalshi bot before anything is provisioned.
 
 import { describe, expect, it } from "vitest";
-import { KALSHI_DEFAULT_REGION, US_REGION_SLUGS, assertRegionForVenue } from "../src/commands/deploy.js";
+import { KALSHI_DEFAULT_REGION, US_REGION_SLUGS, assertRegionForVenue, checkDropletReuse } from "../src/commands/deploy.js";
+
+describe("deploy size availability", () => {
+  const existing = { region: { slug: "nyc3", name: "New York" }, size_slug: "legacy" };
+  it("keeps the matching droplet even if its size is no longer offered", () => {
+    expect(checkDropletReuse(existing, "nyc3", "legacy", ["new"])).toBe(true);
+  });
+  it("still checks the catalog for new droplets, moves and resizes", () => {
+    expect(() => checkDropletReuse(null, "nyc3", "legacy", ["new"])).toThrow(/not offered/);
+    expect(() => checkDropletReuse(existing, "nyc1", "legacy", ["new"])).toThrow(/not offered/);
+    expect(() => checkDropletReuse(existing, "nyc3", "other", ["new"])).toThrow(/not offered/);
+    expect(checkDropletReuse(existing, "nyc3", "new", ["new"])).toBe(false);
+  });
+});
 
 describe("deploy region gate", () => {
   it("accepts every US slug for kalshi", () => {
