@@ -93,7 +93,15 @@ export interface Candidate {
   cutoffAt: number;
 }
 
-interface DoneRecord { at: number; eventRef: string; topic?: TopicKey; cutoffAt?: number }
+interface DoneRecord {
+  at: number;
+  eventRef: string;
+  topic?: TopicKey;
+  cutoffAt?: number;
+  // Old checkpoints used the same untyped record for fills and refusals.
+  kind?: "filled" | "forbidden" | "permission";
+  deniedAt?: number;
+}
 
 interface PendingEntry {
   placedAt: number;
@@ -329,20 +337,33 @@ export class ProperBetStrategy implements Strategy {
       const series = tickerSeries(ref);
       return commoditySet.has(series) ? "commodities" : sportsSet.has(series) ? "sports" : undefined;
     };
-    const markDone = (ref: string, parent?: Parent) => {
-      if (mem.done[ref]) return;
+    const markDone = (ref: string, kind: NonNullable<DoneRecord["kind"]>, parent?: Parent) => {
+      const prior = mem.done[ref];
+      // A position (including a manual purchase) or even a partial fill always wins.
+      if (prior?.kind === "filled") return;
+      if (kind === "permission") {
+        // Never reinterpret an older, unrelated legacy fill as this refusal.
+        if (!parent?.terminalAt || prior?.kind === "forbidden" ||
+          (prior && !prior.kind && prior.at < parent.terminalAt) ||
+          (prior?.deniedAt ?? 0) >= parent.terminalAt) return;
+      }
+      if (kind === "forbidden" && prior?.kind === "forbidden") return;
       const c = mem.candidates[ref];
       const topic = topicOfRef(ref, parent);
-      mem.done[ref] = { at: now, eventRef: eventOf(ref, parent), ...(topic ? { topic } : {}), ...(c ? { cutoffAt: c.cutoffAt } : {}) };
+      mem.done[ref] = { at: prior?.at ?? now, eventRef: eventOf(ref, parent), kind,
+        ...(kind === "permission" ? { deniedAt: parent?.terminalAt } : {}),
+        ...(topic ? { topic } : {}), ...(c ? { cutoffAt: c.cutoffAt } : {}) };
+      if (kind === "permission") ctx.log.info(`zero-fill permission denial on ${ref}: recheck shard cash before entry`);
+      if (kind === "forbidden") ctx.log.info(`not retrying ${ref}: ${parent?.cancelReason}`);
     };
-    for (const pos of ctx.positions) if (pos.size > EPS) markDone(pos.marketRef);
+    for (const pos of ctx.positions) if (pos.size > EPS) markDone(pos.marketRef, "filled");
     for (const p of parents) {
-      if (p.filledSize > EPS) markDone(p.marketRef, p);
-      // A venue that forbids the order (a Kalshi subaccount without permission for the market)
-      // refuses every retry, so the market is not admitted again.
-      else if (p.cancelReason?.startsWith(VENUE_FORBIDDEN_REASON) && !mem.done[p.marketRef]) {
-        ctx.log.info(`not retrying ${p.marketRef}: ${p.cancelReason}`, { marketRef: p.marketRef, parentId: p.id });
-        markDone(p.marketRef, p);
+      if (p.filledSize > EPS || p.priorMarketSize > EPS) markDone(p.marketRef, "filled", p);
+      else if (p.cancelReason?.startsWith(VENUE_FORBIDDEN_REASON)) {
+        const denied = p.status === "canceled" && p.terminalAt !== undefined && p.filledSize === 0 &&
+          p.priorMarketSize === 0 && p.childOrderIds.length === 0 &&
+          p.cancelReason.includes("PERMISSION_DENIED_FOR_SUBTRADER");
+        markDone(p.marketRef, denied ? "permission" : "forbidden", p);
       }
     }
 
@@ -358,7 +379,7 @@ export class ProperBetStrategy implements Strategy {
       if (!set) eventMarkets.set(event, (set = new Set()));
       set.add(ref);
     };
-    for (const [ref, d] of Object.entries(mem.done)) occupy(ref, d.eventRef);
+    for (const [ref, d] of Object.entries(mem.done)) if (d.kind !== "permission") occupy(ref, d.eventRef);
     for (const [ref, p] of active) occupy(ref, eventOf(ref, p));
     for (const [ref, p] of Object.entries(mem.pending)) occupy(ref, p.eventRef);
     for (const ref of openBuys) occupy(ref, eventOf(ref));
@@ -502,7 +523,10 @@ export class ProperBetStrategy implements Strategy {
       // Re-checked on every evaluation: a commodity candidate ingested earlier can drift inside it.
       if (insideMinHoursToClose(cand.commodity, cand.closesAt, cfg, now)) continue;
       if (outsideWindow(cand, cfg, now)) continue;
-      if (mem.done[ref] || book.active.has(ref) || mem.pending[ref] || book.openBuys.has(ref) || book.unowned.has(ref)) continue;
+      const record = mem.done[ref];
+      if (record && record.kind !== "permission") continue;
+      if ((record || cand.topic === "sports") && now - cand.availableAt > DAY) continue;
+      if (book.active.has(ref) || mem.pending[ref] || book.openBuys.has(ref) || book.unowned.has(ref)) continue;
       const last = mem.lastEvaluatedAt[ref];
       if (last !== undefined && now - last < REEVALUATE_MS) continue;
       if (eventBlocked(cand, ref)) continue;
@@ -531,6 +555,11 @@ export class ProperBetStrategy implements Strategy {
       const cand = mem.candidates[ref]!;
       const s = statsByRef.get(ref);
       if (!s) { skip("no-stats"); continue; }
+      const deniedAt = mem.done[ref]?.deniedAt;
+      if (deniedAt !== undefined && (!s.shard || s.shard.updatedAt <= deniedAt || s.shard.updatedAt > now)) {
+        skip("permission"); continue;
+      }
+      if (s.shard && !(s.shard.cash > 0)) { skip("shard-cash"); continue; }
       if (s.status !== undefined && !OPEN_STATUSES.has(s.status.toLowerCase())) { skip("not-open"); continue; }
       if (s.yesBid === undefined || s.yesAsk === undefined) { skip("no-quote"); continue; }
       const pick = pickSide(cand.probYes, s.yesBid, s.yesAsk, cfg.order.entryAt);
@@ -583,6 +612,7 @@ export class ProperBetStrategy implements Strategy {
     let cash: number | undefined;
     let cashRead = false;
     const actions: Action[] = [];
+    const shardSpent = new Map<number, number>();
     for (const q of qualified) {
       const why = eventBlocked(q.cand, q.ref);
       if (why) { skip(why); continue; }
@@ -596,8 +626,13 @@ export class ProperBetStrategy implements Strategy {
       const topicHeadroom = topicCap !== undefined ? (equity * topicCap) / 100 - (book.topicUsd.get(q.cand.topic) ?? 0) : Number.POSITIVE_INFINITY;
       let shares = Math.min(q.shares, sharesWithinUsd(eventHeadroom, q.price, q.lotStep));
       if (Number.isFinite(topicHeadroom)) shares = Math.min(shares, sharesWithinUsd(topicHeadroom, q.price, q.lotStep));
+      const unit = q.price * (1 + feeRate * (1 - q.price));
+      const shard = q.stats.shard;
+      if (shard) {
+        const available = shard.cash - (shardSpent.get(shard.index) ?? 0);
+        shares = Math.min(shares, sharesWithinUsd(Math.floor(available * 100) / 100, unit, q.lotStep));
+      }
       if (cash !== undefined) {
-        const unit = q.price * (1 + feeRate * (1 - q.price));
         shares = Math.min(shares, sharesWithinUsd(cash - book.reservedUsd, unit, q.lotStep));
       }
       if (shares + EPS < q.lotStep || (q.minOrderSize > 0 && shares + EPS < q.minOrderSize)) {
@@ -623,6 +658,7 @@ export class ProperBetStrategy implements Strategy {
       book.eventUsd.set(q.cand.eventRef, (book.eventUsd.get(q.cand.eventRef) ?? 0) + costUsd);
       book.topicUsd.set(q.cand.topic, (book.topicUsd.get(q.cand.topic) ?? 0) + costUsd);
       book.reservedUsd += action.notional;
+      if (shard) shardSpent.set(shard.index, (shardSpent.get(shard.index) ?? 0) + action.notional);
       book.occupy(q.ref, q.cand.eventRef);
       if (!cfg.dryRun) {
         mem.pending[q.ref] = {

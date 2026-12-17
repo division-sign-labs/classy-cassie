@@ -32,7 +32,13 @@ topic cap.
    older information. A candidate that reaches its cutoff is dropped and its working entry
    canceled too. These cancels repeat each tick until the executor snapshot shows the parent
    canceling.
-5. A market with a held position, or a parent with any fill, is done for good. Sports: one
+5. A market with a held position, or a parent with any fill, is done for good. A canceled,
+   zero-fill `PERMISSION_DENIED_FOR_SUBTRADER` without a venue order ID does not occupy
+   an event slot. Cassie checks that the same subaccount has positive cash on the market's
+   exchange index and that Kalshi updated that balance after the denial. An unrelated
+   balance change can also advance this timestamp. Another refusal requires a later update.
+   Other 403s stay blocked. Sports entries and recovered markets require a forecast
+   published within 24 hours. Sports: one
    bet per Kalshi event (both team markets share it), read from positions and the executor
    snapshot as well as memory. Commodities: at most `maxRungsPerEvent` done or working rungs
    per event.

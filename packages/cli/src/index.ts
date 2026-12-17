@@ -118,6 +118,7 @@ program
 
 program
   .command("deploy <botId>")
+  .option("--graph-feed", "keep proper-bet on the read-only graph even if a Quotient API key resolves")
   .option("--from-workspace", "deploy this checkout")
   .description("deploy to DigitalOcean")
   .option("--region <slug>", "droplet region (default: blr1)")

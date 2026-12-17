@@ -402,6 +402,68 @@ describe("proper-bet commodities", () => {
 });
 
 describe("proper-bet re-admission", () => {
+  const denied = (ref: string, terminalAt = NOW - MIN) => ({
+    ...parent({ ref, status: "canceled", cancelReason: `${VENUE_FORBIDDEN_REASON}: 403 PERMISSION_DENIED_FOR_SUBTRADER` }),
+    terminalAt,
+  });
+  const funded = { index: 3, cash: 150, updatedAt: NOW };
+  const market = { yesBid: .50, yesAsk: .52, shard: funded };
+
+  it("recovers a legacy zero-fill denial only with newer shard cash, and stops on another refusal", async () => {
+    const w = world({ markets: { [NBA_LAL]: { ...market } }, parents: [denied(NBA_LAL)], forecasts: [forecast({ ref: NBA_LAL, q: .62 })] });
+    await w.memory.set(MEMORY_KEYS.done, { [NBA_LAL]: { at: NOW, eventRef: "KXNBAGAME-26DEC04LALDEN" } });
+    const tick = async () => enters(await new ProperBetStrategy().tick(ctxFor(w)));
+    for (const shard of [undefined, { ...funded, cash: 0 }, { ...funded, updatedAt: NOW - 2 * MIN }]) {
+      w.markets[NBA_LAL] = { ...market, shard };
+      expect(await tick()).toHaveLength(0);
+      w.now += 6 * MIN;
+    }
+    w.markets[NBA_LAL] = market;
+    expect(await tick()).toHaveLength(1);
+    w.parents.push({ ...denied(NBA_LAL, w.now + 1000), id: "retry", admittedAt: w.now });
+    w.now += 6 * MIN;
+    expect(await tick()).toHaveLength(0);
+    w.parents = [];
+    w.now += 20 * MIN;
+    expect(await tick()).toHaveLength(0);
+  });
+
+  it("waits for a new sports forecast after a day even when the shard is funded", async () => {
+    const w = world({ markets: { [NBA_LAL]: market }, parents: [denied(NBA_LAL)], forecasts: [
+      forecast({ ref: NBA_LAL, q: .62, at: NOW - DAY + MIN }),
+    ] });
+    w.now += 2 * MIN;
+    await w.memory.set(MEMORY_KEYS.cursor, NOW - 2 * DAY);
+    expect(enters(await new ProperBetStrategy().tick(ctxFor(w)))).toHaveLength(0);
+    w.forecasts.push(forecast({ ref: NBA_LAL, q: .62, at: w.now }));
+    expect(enters(await new ProperBetStrategy().tick(ctxFor(w)))).toHaveLength(1);
+  });
+
+  it("keeps true fills and manual holdings done even after a restart and a balance change", async () => {
+    for (const manual of [true, false]) {
+      const w = world({ markets: { [NBA_LAL]: market }, parents: [denied(NBA_LAL)],
+        forecasts: [forecast({ ref: NBA_LAL, q: .62 })] });
+      if (manual) w.positions.push(position(NBA_LAL, 5, .50, "NO"));
+      else w.parents.push(parent({ ref: NBA_LAL, id: "partial", status: "canceled", filledSize: 1 }));
+      expect(enters(await new ProperBetStrategy().tick(ctxFor(w)))).toHaveLength(0);
+      w.positions = [];
+      w.parents = [denied(NBA_LAL)];
+      w.now += 6 * MIN;
+      expect(enters(await new ProperBetStrategy().tick(ctxFor(w)))).toHaveLength(0);
+    }
+  });
+
+  it("zero-fill denials do not occupy both commodity slots, and orders share shard cash", async () => {
+    const refs = [1, 2, 3, 4].map(i => `KXWTI-26DEC0514-T${i}`);
+    const w = world({ parents: refs.slice(0, 2).map(ref => denied(ref)),
+      forecasts: refs.map((ref, i) => forecast({ ref, q: i < 2 ? .50 : .64, kind: "commodity" })),
+      markets: Object.fromEntries(refs.map(ref => [ref, { ...market, shard: { ...funded, index: 2, cash: 3 } }])),
+    });
+    const es = enters(await new ProperBetStrategy().tick(ctxFor(w)));
+    expect(es.map(e => e.marketRef)).toEqual([refs[2]]);
+    expect(es[0]!.notional).toBeLessThanOrEqual(3);
+  });
+
   it("re-admits a market whose parent ended with zero fills, on a later evaluation", async () => {
     const w = world({ markets: { [NBA_LAL]: { yesBid: 0.50, yesAsk: 0.52 } }, forecasts: [forecast({ ref: NBA_LAL, q: 0.60 })] });
     const s = new ProperBetStrategy();

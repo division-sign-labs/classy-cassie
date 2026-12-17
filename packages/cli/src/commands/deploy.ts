@@ -63,6 +63,7 @@ export interface DeployOpts {
   size?: string;
   yes?: boolean;
   fromWorkspace?: boolean;
+  graphFeed?: boolean;
   /** undefined keeps the saved choice; false is --no-dashboard. */
   dashboard?: boolean;
   dashboardPort?: number;
@@ -610,6 +611,7 @@ function writeFile(target: Target, path: string, content: string, mode: string, 
 
 export async function runDeploy(botId: string, opts: DeployOpts = {}): Promise<void> {
   const loadedCfg = loadBotConfig(botId);
+  if (opts.graphFeed && loadedCfg.strategy.id !== "proper-bet") throw new Error("--graph-feed requires proper-bet");
   let cfg = loadedCfg;
   if (cfg.strategy.id === "quotient-swing") QuotientSwingConfigSchema.parse(cfg.strategy.config);
   if (cfg.venue === "lighter") {
@@ -644,8 +646,7 @@ export async function runDeploy(botId: string, opts: DeployOpts = {}): Promise<v
   const polymarketGaslessAuth = await resolvePolymarketGaslessAuth(cfg);
   const needsQuotientKey = requiresQuotientKey(cfg);
   const properBet = cfg.strategy.id === "proper-bet";
-  // proper-bet reads Q forecasts through the Quotient API whenever a key resolves.
-  const resolvedQuotient = needsQuotientKey || properBet ? await resolveQuotientToken(botId) : undefined;
+  const resolvedQuotient = needsQuotientKey || (properBet && !opts.graphFeed) ? await resolveQuotientToken(botId) : undefined;
   if (needsQuotientKey && !resolvedQuotient) {
     throw new Error(
       "no Quotient signals key found — set QUOTIENT_API_TOKEN/QUOTIENT_API_KEY in the environment or nearest .local.env, " +

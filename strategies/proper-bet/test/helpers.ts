@@ -27,6 +27,7 @@ export class MemoryMap implements StrategyMemory {
 }
 
 export interface Mkt {
+  shard?: { index: number; cash: number; updatedAt: number };
   yesBid: number;
   yesAsk: number;
   volume24h?: number;
@@ -130,7 +131,7 @@ export function ctxFor(w: World, config: unknown = {}): StrategyContext {
         if (w.statsFail) throw new Error("kalshi 503");
         return refs.filter((r) => w.markets[r]).map((r) => {
           const m = w.markets[r]!;
-          return { marketRef: r, status: m.status ?? "active", yesBid: m.yesBid, yesAsk: m.yesAsk, volume24h: m.volume24h ?? 1000, fractionalTrading: m.fractional ?? false };
+          return { marketRef: r, status: m.status ?? "active", yesBid: m.yesBid, yesAsk: m.yesAsk, volume24h: m.volume24h ?? 1000, fractionalTrading: m.fractional ?? false, shard: m.shard };
         });
       },
       executionMarket: async (ref, side) => { w.bookCalls.push(`${ref}:${side}`); return executionMarket(w, ref, side); },

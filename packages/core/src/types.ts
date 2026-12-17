@@ -426,6 +426,8 @@ export interface GraphForecastQuery {
 /** Batched venue market stats for candidate screening (Kalshi GET /markets?tickers=). */
 export interface MarketStats {
   marketRef: string;
+  /** Account-bound Kalshi shard cash. No other subaccount's funds are included. */
+  shard?: { index: number; cash: number; updatedAt: number };
   status?: string;
   yesBid?: number;
   yesAsk?: number;
@@ -743,7 +745,7 @@ export interface VenueAdapter {
   /** Canonical parent event for cross-market exposure caps. */
   eventRef?(marketRef: string): Promise<string | undefined>;
   /** Batched quotes, volume and close time for many markets (Kalshi). */
-  marketStats?(marketRefs: readonly string[]): Promise<MarketStats[]>;
+  marketStats?(marketRefs: readonly string[], account?: VenueAccount): Promise<MarketStats[]>;
   /** Series fee schedule (Kalshi), cached by the adapter. */
   seriesFee?(seriesTicker: string): Promise<SeriesFee | undefined>;
   candles?(marketRef: string, interval: CandleInterval, lookback: number): Promise<Candle[]>;

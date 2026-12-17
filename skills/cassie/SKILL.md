@@ -1164,6 +1164,11 @@ every 10 minutes, follows a rising bid, and stays at or below
 only when a seller comes down to it.
 Partial fills are kept and a market with any fill is done. A market whose order ended with
 zero fills (deadline, restart, `cassie pause`, outage) can qualify again later.
+For a subtrader permission denial, Cassie requires a canceled zero-fill attempt without
+a venue order ID and a positive balance updated after the refusal on that same shard
+and subaccount. These refusals do not occupy event slots. Other 403s stay blocked.
+Sports entries and recovered markets require a forecast published within 24 hours.
+The strategy also limits entries to the available cash on each market's shard.
 
 **Forecast feed.** A background poller reads every committed Q forecast from the Quotient
 API (`GET /api/v1/latest`, the last 6 h) every 10 minutes and keeps the Kalshi ones. It needs
@@ -1180,7 +1185,8 @@ A bot with no Quotient key reads the same forecasts from the Quotient graph inst
 `NEO4J_PASSWORD` and `NEO4J_DATABASE`. That needs graph access, so it is for Quotient's own
 bots. Either credential reaches the droplet over SSH stdin in `/etc/cassie/<botId>.env`,
 never in the bot JSON, user-data or a command line. When both resolve, the key wins and the
-graph credentials are not sent.
+graph credentials are not sent. Use `cassie deploy <botId> --graph-feed` to select the
+read-only graph explicitly for this deployment even when an API key resolves.
 
 **Configure and deploy.** `cassie strategy` does not edit proper-bet; edit the bot JSON:
 

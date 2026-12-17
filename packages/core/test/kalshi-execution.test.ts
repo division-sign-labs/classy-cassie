@@ -190,8 +190,25 @@ describe("Kalshi durable execution boundary", () => {
     await expect(conflict.adapter.openOrders(acct)).rejects.toThrow("conflicting");
   });
 
-  it("records the 2026-12-04 venue verification for the batched market and series reads", () => {
-    expect(harness().adapter.verifiedAgainst).toBe("2026-12-05");
+  it("records the verification for shard balance reads", () => {
+    expect(harness().adapter.verifiedAgainst).toBe("2026-12-16");
+  });
+
+  it("joins only this account's balance to each market's shard, never falling back to primary cash", async () => {
+    const { adapter, calls } = harness(call => call.url.pathname.endsWith("/balances") ? {
+      subaccount_balances: [
+        { subaccount_number: 6, exchange_index: 3, balance: "150.0000", updated_ts: 1797464549 },
+        { subaccount_number: 6, exchange_index: 0, balance: "170.2602", updated_ts: 1797464557 },
+        { subaccount_number: 0, exchange_index: 2, balance: "700", updated_ts: 1797464557 },
+      ],
+    } : { markets: [{ ticker: "NBA", exchange_index: 3 }, { ticker: "WTI", exchange_index: 2 }, { ticker: "UNKNOWN" }] });
+    const stats = await adapter.marketStats(["NBA", "WTI", "UNKNOWN"], { ...acct, subaccount: 6 });
+    expect(stats.map(s => s.shard)).toEqual([
+      { index: 3, cash: 150, updatedAt: 1797464549000 },
+      { index: 2, cash: 0, updatedAt: 0 },
+      { index: -1, cash: 0, updatedAt: 0 },
+    ]);
+    expect(calls.filter(c => c.url.pathname.endsWith("/portfolio/subaccounts/balances"))).toHaveLength(1);
   });
 
   it("reads market stats in chunks of 50 tickers and parses quotes, volume, open interest and close time", async () => {

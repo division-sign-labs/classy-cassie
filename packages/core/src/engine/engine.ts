@@ -404,7 +404,8 @@ export class Engine {
       openOrders: () => adapter.openOrders(account),
       fills: (since) => adapter.fills(account, since),
       eventRef: adapter.eventRef ? (m) => adapter.eventRef!(m) : undefined,
-      marketStats: adapter.marketStats ? (refs) => adapter.marketStats!(refs) : undefined,
+      marketStats: adapter.marketStats ? (refs) => this.d.config.strategy.id === PROPER_BET_STRATEGY_ID
+        ? adapter.marketStats!(refs, account) : adapter.marketStats!(refs) : undefined,
       seriesFee: adapter.seriesFee ? (series) => adapter.seriesFee!(series) : undefined,
       executionMarket: adapter.executionMarket ? (m, outcome) => adapter.executionMarket!(m, outcome) : undefined,
       candles: adapter.candles ? (m, i, l) => adapter.candles!(m, i, l) : undefined,

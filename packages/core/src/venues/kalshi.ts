@@ -283,6 +283,7 @@ type KalshiOrderRow = {
   status?: string; created_time?: string; expiration_time?: string;
 };
 type KalshiMarket = {
+  exchange_index?: number;
   ticker?: string; event_ticker?: string; status?: string; close_time?: string; open_time?: string;
   market_type?: string; fractional_trading_enabled?: boolean; volume_24h_fp?: string | number;
   price_level_structure?: string;
@@ -386,8 +387,8 @@ function mapOrderStatus(status: string | undefined, remaining: number, initial: 
 
 export class KalshiAdapter implements VenueAdapter {
   readonly id = "kalshi" as const;
-  // 2026-12-04: re-verified for the batched GET /markets?tickers= screen and GET /series/{ticker} fee schedule.
-  readonly verifiedAgainst = "2026-12-05";
+  // Checked GET /markets exchange_index and GET /portfolio/subaccounts/balances.
+  readonly verifiedAgainst = "2026-12-16";
   readonly supportsNativeTriggers = false;
 
   private readonly opts: AdapterOpts;
@@ -689,16 +690,35 @@ export class KalshiAdapter implements VenueAdapter {
    * only filter Kalshi returns every listed market in one response (no cursor, no limit).
    * Rows for tickers that were not asked for are ignored; unknown tickers are simply absent.
    */
-  async marketStats(marketRefs: readonly string[]): Promise<MarketStats[]> {
+  async marketStats(marketRefs: readonly string[], account?: VenueAccount): Promise<MarketStats[]> {
     const refs = [...new Set(marketRefs.map(ref => ref.trim()).filter(Boolean))];
     const out: MarketStats[] = [];
+    const shards = new Map<number, NonNullable<MarketStats["shard"]>>();
+    if (account && refs.length) {
+      const subaccount = kalshiSubaccount(account);
+      const { subaccount_balances } = await this.request<{
+        subaccount_balances: { subaccount_number: number; exchange_index: number; balance: string; updated_ts: number }[];
+      }>("GET", "/portfolio/subaccounts/balances", { auth: true });
+      for (const row of subaccount_balances) {
+        if (row.subaccount_number !== subaccount) continue;
+        const cash = optionalNumber(row.balance);
+        if (cash === undefined || !Number.isSafeInteger(row.updated_ts) || row.updated_ts <= 0) continue;
+        shards.set(row.exchange_index, { index: row.exchange_index, cash, updatedAt: row.updated_ts * 1000 });
+      }
+    }
     for (let i = 0; i < refs.length; i += MARKET_STATS_CHUNK) {
       const chunk = refs.slice(i, i + MARKET_STATS_CHUNK), wanted = new Set(chunk);
       const res = await this.request<{ markets?: KalshiMarket[] }>("GET", "/markets", { query: { tickers: chunk.join(",") } });
       for (const m of res.markets ?? []) {
         if (typeof m.ticker !== "string" || !wanted.has(m.ticker)) continue;
         wanted.delete(m.ticker);
-        out.push(mapKalshiMarketStats(m as KalshiMarket & { ticker: string }));
+        const stats = mapKalshiMarketStats(m as KalshiMarket & { ticker: string });
+        if (account) {
+          // Missing pairs are not provisioned. Never substitute aggregate collateral.
+          const index = m.exchange_index ?? -1;
+          stats.shard = shards.get(index) ?? { index, cash: 0, updatedAt: 0 };
+        }
+        out.push(stats);
         if (typeof m.event_ticker === "string" && m.event_ticker.trim()) this.eventRefCache.set(m.ticker, `kalshi:${m.event_ticker.trim()}`);
       }
     }
